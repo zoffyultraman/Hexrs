@@ -483,6 +483,15 @@ impl VisionController {
             .and_then(|guard| guard.clone())
     }
 
+    /// Consumes and returns the latest unread WinRT OCR status reported by the WGC capture thread.
+    pub fn take_latest_ocr_status(&self) -> Option<OcrEnvironmentStatus> {
+        self.shared
+            .last_ocr_status
+            .write()
+            .ok()
+            .and_then(|mut guard| guard.take())
+    }
+
     /// Stops any active capture session and shuts down the supervisor thread.
     pub fn shutdown(&mut self) {
         self.shared.active.store(false, Ordering::Release);

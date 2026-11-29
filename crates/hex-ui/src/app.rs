@@ -455,8 +455,8 @@ impl HexrsApp {
             }
         }
         if !self.ocr_probe_in_flight {
-            if let Some(capture_status) = self.vision.latest_ocr_status() {
-                if self.apply_ocr_status(capture_status, "wgc_capture") {
+            if let Some(cap_status) = self.vision.take_latest_ocr_status() {
+                if self.apply_ocr_status(cap_status, "wgc_capture") {
                     dirty = true;
                 }
             }
@@ -782,6 +782,7 @@ impl HexrsApp {
         if self.ocr_probe_in_flight {
             return;
         }
+        let _ = self.vision.take_latest_ocr_status();
         self.ocr_probe_in_flight = true;
         self.ocr_cmd_copied = false;
         if let Some(ref tray_ctrl) = self.tray {
