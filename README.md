@@ -50,6 +50,18 @@
       <sub><strong>局内海克斯 3/4 卡实时 OCR 评分</strong>：按需抓屏自动对齐每张海克斯卡牌正上方，展示英雄搭配梯度、胜率、选取率、最优 <strong>★ 推荐</strong> 与低样本刷新提醒</sub>
     </td>
   </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="./docs/images/loading-screen-overview.jpg" alt="加载界面 10 人综合战力总览与顶部 VS 概览栏" width="100%" />
+      <br />
+      <sub><strong>10 人加载总览</strong>：全分辨率按比例贴合 10 张英雄加载卡顶部，展示梯度、胜率、V2 战力分、开黑与 <strong>★ MVP</strong>，顶部 VS 栏实时汇总双方均分与车队结构</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="./docs/images/in-game-tab-scoreboard.jpg" alt="局内长按 Tab 双侧 10 人实时战绩面板与右上角可折叠出装 HUD" width="100%" />
+      <br />
+      <sub><strong>局内长按 <code>Tab</code> 双侧战绩</strong>：按住 <code>Tab</code> 在原生战绩框两侧逐行对齐展示 10 人实时强度与评分（松手即隐、零点击遮挡），右上角同步提供可折叠六神装 HUD</sub>
+    </td>
+  </tr>
 </table>
 
 ---
