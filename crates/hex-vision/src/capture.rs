@@ -8,7 +8,9 @@ use hex_core::AppEvent;
 use hex_data::{AugmentHashEntry, AugmentNameEntry};
 use tracing::{debug, info, warn};
 
-use crate::ocr::{AugmentTextMatcher, LoadingAlignmentTargets, TabAlignmentTargets};
+use crate::ocr::{
+    AugmentTextMatcher, LoadingAlignmentTargets, OcrEnvironmentStatus, TabAlignmentTargets,
+};
 use crate::phash::AugmentMatcher;
 use crate::roi::SharedRoiManifest;
 
@@ -170,6 +172,7 @@ struct VisionShared {
     max_distance: AtomicU32,
     game_ctx: RwLock<VisionGameContext>,
     gate: Mutex<AramAugmentGate>,
+    last_ocr_status: RwLock<Option<OcrEnvironmentStatus>>,
     last_unsupported_mode_warned: Mutex<Option<String>>,
     wake_lock: Mutex<()>,
     wake_cv: Condvar,
@@ -251,6 +254,7 @@ impl VisionController {
             max_distance: AtomicU32::new(DEFAULT_MAX_HAMMING_DISTANCE),
             game_ctx: RwLock::new(VisionGameContext::default()),
             gate: Mutex::new(AramAugmentGate::default()),
+            last_ocr_status: RwLock::new(None),
             last_unsupported_mode_warned: Mutex::new(None),
             wake_lock: Mutex::new(()),
             wake_cv: Condvar::new(),
@@ -470,6 +474,15 @@ impl VisionController {
         self.shared.notify_supervisor();
     }
 
+    /// Returns the most recent WinRT OCR status reported by the WGC capture thread, if any.
+    pub fn latest_ocr_status(&self) -> Option<OcrEnvironmentStatus> {
+        self.shared
+            .last_ocr_status
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
     /// Stops any active capture session and shuts down the supervisor thread.
     pub fn shutdown(&mut self) {
         self.shared.active.store(false, Ordering::Release);
@@ -643,22 +656,34 @@ mod win_capture {
         type Error = BoxError;
 
         fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
-            let ocr_recognizer = WinOcrRecognizer::new();
-            if let Some(ref ocr) = ocr_recognizer {
+            let (ocr_recognizer, ocr_status) = WinOcrRecognizer::try_init();
+            if let Ok(mut guard) = ctx.flags.last_ocr_status.write() {
+                *guard = Some(ocr_status.clone());
+            }
+            if ocr_status.is_chinese_ready {
                 info!(
-                    ocr_lang = %ocr.language_tag(),
-                    available_langs = ?ocr.available_languages(),
-                    "WinRT OcrEngine initialized on WGC capture thread"
+                    ocr_lang = %ocr_status.active_language.as_deref().unwrap_or("unknown"),
+                    available_langs = ?ocr_status.available_languages,
+                    ro_init = %ocr_status.ro_init_status,
+                    detail = %ocr_status.error_detail.as_deref().unwrap_or(""),
+                    "WinRT OcrEngine initialized with Chinese OCR on WGC capture thread"
                 );
-                if !ocr.is_chinese() {
-                    warn!(
-                        ocr_lang = %ocr.language_tag(),
-                        available_langs = ?ocr.available_languages(),
-                        "WinRT OcrEngine is using a non-Chinese language; Chinese augment OCR cannot match, will fall back to strict ROI pHash"
-                    );
-                }
+            } else if let Some(ref lang) = ocr_status.active_language {
+                warn!(
+                    ocr_lang = %lang,
+                    available_langs = ?ocr_status.available_languages,
+                    ro_init = %ocr_status.ro_init_status,
+                    detail = %ocr_status.error_detail.as_deref().unwrap_or(""),
+                    "WinRT OcrEngine is using a non-Chinese language; install Language.OCR~~~zh-CN~0.0.1.0 to enable Chinese augment/loading/Tab OCR (falling back to strict ROI pHash)"
+                );
             } else {
-                warn!("WinRT OcrEngine unavailable; falling back to strict ROI pHash");
+                warn!(
+                    ocr_lang = "none",
+                    available_langs = ?ocr_status.available_languages,
+                    ro_init = %ocr_status.ro_init_status,
+                    detail = %ocr_status.error_detail.as_deref().unwrap_or(""),
+                    "WinRT OcrEngine unavailable; install Language.OCR~~~zh-CN~0.0.1.0 to enable Chinese augment/loading/Tab OCR (falling back to strict ROI pHash)"
+                );
             }
 
             Ok(Self {

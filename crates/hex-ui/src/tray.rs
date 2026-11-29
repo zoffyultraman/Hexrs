@@ -13,6 +13,7 @@ pub enum TrayAction {
     ToggleOverlay,
     ToggleOverlayCorner,
     ToggleDiagnostics,
+    OpenDiagnostics,
     CheckAppUpdate,
     OpenReleasePage,
     CheckDataUpdate,
@@ -29,11 +30,13 @@ pub struct TrayController {
     tray_icon: TrayIcon,
     status_item: MenuItem,
     version_item: MenuItem,
+    ocr_status_item: MenuItem,
     toggle_overlay_item: CheckMenuItem,
     toggle_corner_item: MenuItem,
     toggle_diagnostics_item: CheckMenuItem,
     toggle_telemetry_item: CheckMenuItem,
     version_item_id: MenuId,
+    ocr_status_item_id: MenuId,
     toggle_overlay_id: MenuId,
     toggle_corner_id: MenuId,
     toggle_diagnostics_id: MenuId,
@@ -53,6 +56,7 @@ impl TrayController {
 
         let status_item = MenuItem::new("状态: 休眠中", false, None);
         let version_item = MenuItem::new(format!("版本: {app_version}"), false, None);
+        let ocr_status_item = MenuItem::new("OCR: 检测中…", false, None);
         let toggle_overlay_item = CheckMenuItem::new("显示悬浮窗", true, true, None);
         let toggle_corner_item = MenuItem::new("局内位置: 右上角 (点击切左上角)", true, None);
         let toggle_diagnostics_item = CheckMenuItem::new("显示诊断面板", true, false, None);
@@ -75,6 +79,8 @@ impl TrayController {
             .context("failed to append status tray item")?;
         menu.append(&version_item)
             .context("failed to append version tray item")?;
+        menu.append(&ocr_status_item)
+            .context("failed to append ocr-status tray item")?;
         menu.append(&sep1)
             .context("failed to append separator")?;
         menu.append(&toggle_overlay_item)
@@ -101,6 +107,7 @@ impl TrayController {
             .context("failed to append quit item")?;
 
         let version_item_id = version_item.id().clone();
+        let ocr_status_item_id = ocr_status_item.id().clone();
         let toggle_overlay_id = toggle_overlay_item.id().clone();
         let toggle_corner_id = toggle_corner_item.id().clone();
         let toggle_diagnostics_id = toggle_diagnostics_item.id().clone();
@@ -126,11 +133,13 @@ impl TrayController {
             tray_icon,
             status_item,
             version_item,
+            ocr_status_item,
             toggle_overlay_item,
             toggle_corner_item,
             toggle_diagnostics_item,
             toggle_telemetry_item,
             version_item_id,
+            ocr_status_item_id,
             toggle_overlay_id,
             toggle_corner_id,
             toggle_diagnostics_id,
@@ -151,6 +160,8 @@ impl TrayController {
             let id = event.id;
             if id == self.version_item_id {
                 actions.push(TrayAction::OpenReleasePage);
+            } else if id == self.ocr_status_item_id {
+                actions.push(TrayAction::OpenDiagnostics);
             } else if id == self.toggle_overlay_id {
                 actions.push(TrayAction::ToggleOverlay);
             } else if id == self.toggle_corner_id {
@@ -192,6 +203,12 @@ impl TrayController {
     pub fn update_app_version_status(&self, label: &str, clickable: bool) {
         self.version_item.set_text(label);
         self.version_item.set_enabled(clickable);
+    }
+
+    /// Updates the WinRT OCR status menu item text and clickability.
+    pub fn update_ocr_status(&self, label: &str, clickable: bool) {
+        self.ocr_status_item.set_text(label);
+        self.ocr_status_item.set_enabled(clickable);
     }
 
     /// Updates the in-game corner menu label cleanly when flipped between TopLeft and TopRight.

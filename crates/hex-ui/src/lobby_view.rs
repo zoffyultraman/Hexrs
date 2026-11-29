@@ -50,6 +50,12 @@ pub fn render_lobby_sidebar(app: &HexrsApp, cx: &mut Context<HexrsApp>) -> Div {
             &app.app_update_state,
             cx,
         ))
+        .when(
+            app.ocr_status
+                .as_ref()
+                .is_some_and(|s| s.needs_chinese_ocr_pack()),
+            |root| root.child(render_ocr_warning_banner(cx)),
+        )
         .child(
             div()
                 .id("lobby-sidebar-scroll")
@@ -130,6 +136,48 @@ fn render_preview_banner(cx: &mut Context<HexrsApp>) -> Div {
                 .child("退出预览")
                 .on_click(cx.listener(|this, _event, _window, cx| {
                     this.set_preview_mode(None, cx);
+                })),
+        )
+}
+
+fn render_ocr_warning_banner(cx: &mut Context<HexrsApp>) -> Div {
+    div()
+        .px_3()
+        .py_1()
+        .bg(theme::warning_bg())
+        .border_b_1()
+        .border_color(theme::warning_border())
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::warning_text())
+                .child("⚠ 缺少系统中文 OCR · 选牌无法识别"),
+        )
+        .child(
+            div()
+                .id("lobby-open-ocr-fix-btn")
+                .cursor_pointer()
+                .px_2()
+                .py(px(1.0))
+                .rounded(px(3.0))
+                .bg(theme::card_bg())
+                .border_1()
+                .border_color(theme::warning_border())
+                .hover(|s| s.bg(theme::card_elevated_bg()))
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::warning_text())
+                .child("查看修复")
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.open_diagnostics(cx);
                 })),
         )
 }

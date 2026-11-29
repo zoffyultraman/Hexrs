@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
-use crossbeam_channel::{unbounded, Receiver};
+use crossbeam_channel::{unbounded, Receiver, Sender};
 use gpui::{div, prelude::*, px, Context, Div, FontWeight, Render, Rgba, Window};
 use hex_core::{
     AppEvent, AppMode, AugmentOfferLayout, ChampSelectState, CoreDiagnostics, CoreHandle,
@@ -19,8 +19,9 @@ use hex_data::{
     DEFAULT_RELEASES_PAGE_URL,
 };
 use hex_vision::{
-    LoadingAlignmentTargets, LoadingSlotTarget, SharedRoiManifest, TabAlignmentTargets,
-    VisionController, VisionGameContext,
+    spawn_ocr_environment_probe, LoadingAlignmentTargets, LoadingSlotTarget, OcrEnvironmentStatus,
+    SharedRoiManifest, TabAlignmentTargets, VisionController, VisionGameContext,
+    INSTALL_ZH_CN_OCR_PS_CMD,
 };
 use tracing::{debug, info, warn};
 
@@ -130,6 +131,11 @@ pub struct HexrsApp {
     app_update_tx: crossbeam_channel::Sender<anyhow::Result<AppUpdateOutcome>>,
     app_update_rx: Receiver<anyhow::Result<AppUpdateOutcome>>,
     app_update_in_flight: bool,
+    pub(crate) ocr_status: Option<OcrEnvironmentStatus>,
+    ocr_probe_tx: Sender<OcrEnvironmentStatus>,
+    ocr_probe_rx: Receiver<OcrEnvironmentStatus>,
+    ocr_probe_in_flight: bool,
+    ocr_cmd_copied: bool,
     reporter: EogReporter,
     core_handle: CoreHandle,
     vision: VisionController,
@@ -212,6 +218,8 @@ impl HexrsApp {
             APP_VERSION.to_owned(),
             app_update_tx.clone(),
         );
+        let (ocr_probe_tx, ocr_probe_rx) = unbounded::<OcrEnvironmentStatus>();
+        spawn_ocr_environment_probe(ocr_probe_tx.clone());
         let reporter = EogReporter::from_env();
 
         let mode = core_handle.current_mode();
@@ -283,6 +291,11 @@ impl HexrsApp {
             app_update_tx,
             app_update_rx,
             app_update_in_flight: true,
+            ocr_status: None,
+            ocr_probe_tx,
+            ocr_probe_rx,
+            ocr_probe_in_flight: true,
+            ocr_cmd_copied: false,
             reporter,
             core_handle,
             vision,
@@ -435,6 +448,20 @@ impl HexrsApp {
             }
         }
 
+        while let Ok(status) = self.ocr_probe_rx.try_recv() {
+            self.ocr_probe_in_flight = false;
+            if self.apply_ocr_status(status, "startup_probe") {
+                dirty = true;
+            }
+        }
+        if !self.ocr_probe_in_flight {
+            if let Some(capture_status) = self.vision.latest_ocr_status() {
+                if self.apply_ocr_status(capture_status, "wgc_capture") {
+                    dirty = true;
+                }
+            }
+        }
+
         if let Some(actions) = self.tray.as_ref().map(TrayController::poll_actions) {
             for action in actions {
                 match action {
@@ -502,6 +529,10 @@ impl HexrsApp {
                             .unwrap_or(!self.telemetry_enabled);
                         self.reporter.set_enabled(self.telemetry_enabled);
                         info!(enabled = self.telemetry_enabled, "anonymized EOG telemetry toggled");
+                    }
+                    TrayAction::OpenDiagnostics => {
+                        self.open_diagnostics(cx);
+                        dirty = true;
                     }
                     TrayAction::CheckAppUpdate => {
                         self.trigger_app_update_check(cx);
@@ -697,6 +728,89 @@ impl HexrsApp {
         }
         self.reset_window_sync_cache();
         cx.notify();
+    }
+
+    /// Opens the diagnostics panel, clears any active UI previews, and syncs tray check state.
+    pub fn open_diagnostics(&mut self, cx: &mut Context<Self>) {
+        self.diagnostics_open = true;
+        self.preview_mode = None;
+        self.preview_loading_screen = false;
+        self.preview_tab_scoreboard = false;
+        self.clear_offered_augment_state();
+        if let Some(ref tray_ctrl) = self.tray {
+            tray_ctrl.set_diagnostics_checked(true);
+        }
+        self.reset_window_sync_cache();
+        cx.notify();
+    }
+
+    fn apply_ocr_status(&mut self, status: OcrEnvironmentStatus, source: &'static str) -> bool {
+        if self.ocr_status.as_ref() == Some(&status) {
+            return false;
+        }
+        if status.is_chinese_ready {
+            let lang = status.active_language.as_deref().unwrap_or("zh");
+            info!(
+                source,
+                ocr_lang = %lang,
+                available_langs = ?status.available_languages,
+                ro_init = %status.ro_init_status,
+                "WinRT Chinese OCR is ready"
+            );
+            if let Some(ref tray_ctrl) = self.tray {
+                tray_ctrl.update_ocr_status(&format!("OCR: 已就绪 ({lang})"), false);
+            }
+        } else {
+            warn!(
+                source,
+                ocr_lang = %status.active_language.as_deref().unwrap_or("none"),
+                available_langs = ?status.available_languages,
+                ro_init = %status.ro_init_status,
+                detail = %status.error_detail.as_deref().unwrap_or(""),
+                "WinRT Chinese OCR pack missing or unavailable"
+            );
+            if let Some(ref tray_ctrl) = self.tray {
+                tray_ctrl.update_ocr_status("⚠ 缺少中文 OCR (点击查看修复)", true);
+            }
+        }
+        self.ocr_status = Some(status);
+        true
+    }
+
+    /// Re-runs the WinRT OCR environment probe on a dedicated background thread.
+    pub fn trigger_ocr_probe(&mut self, cx: &mut Context<Self>) {
+        if self.ocr_probe_in_flight {
+            return;
+        }
+        self.ocr_probe_in_flight = true;
+        self.ocr_cmd_copied = false;
+        if let Some(ref tray_ctrl) = self.tray {
+            tray_ctrl.update_ocr_status("OCR: 检测中…", false);
+        }
+        spawn_ocr_environment_probe(self.ocr_probe_tx.clone());
+        info!("manual WinRT OCR environment probe started");
+        cx.notify();
+    }
+
+    /// Opens Windows Settings → Region & Language so the user can install Chinese OCR.
+    pub fn open_windows_language_settings(&self) {
+        if let Err(err) = win32::open_windows_language_settings() {
+            warn!(error = %err, "failed to open Windows language settings");
+        }
+    }
+
+    /// Copies the PowerShell Simplified Chinese OCR install command to the clipboard.
+    pub fn copy_ocr_install_command(&mut self, cx: &mut Context<Self>) {
+        match win32::copy_text_to_clipboard(INSTALL_ZH_CN_OCR_PS_CMD) {
+            Ok(()) => {
+                self.ocr_cmd_copied = true;
+                info!("copied Windows zh-CN OCR PowerShell install command to clipboard");
+                cx.notify();
+            }
+            Err(err) => {
+                warn!(error = %err, "failed to copy OCR install command to clipboard");
+            }
+        }
     }
 
     /// Closes the diagnostics panel and syncs the tray check item.
@@ -2539,6 +2653,37 @@ fn render_diagnostics_panel(app: &HexrsApp, cx: &mut Context<HexrsApp>) -> Div {
     } else {
         "查看 Release ↗"
     };
+    let (ocr_engine_label, ocr_engine_color, ocr_langs_label) = match app.ocr_status.as_ref() {
+        Some(status) => (
+            status.summary_text(),
+            if status.is_chinese_ready {
+                theme::cyan()
+            } else {
+                theme::warning_text()
+            },
+            status.available_languages_display(),
+        ),
+        None => ("检测中…".to_owned(), theme::text_muted(), "-".to_owned()),
+    };
+    let ocr_needs_pack = app
+        .ocr_status
+        .as_ref()
+        .is_some_and(OcrEnvironmentStatus::needs_chinese_ocr_pack);
+    let ocr_error_detail = app
+        .ocr_status
+        .as_ref()
+        .and_then(|s| s.error_detail.clone())
+        .filter(|d| !d.trim().is_empty());
+    let copy_ocr_btn_label = if app.ocr_cmd_copied {
+        "已复制命令 ✓"
+    } else {
+        "复制安装命令"
+    };
+    let reprobe_ocr_btn_label = if app.ocr_probe_in_flight {
+        "检测中…"
+    } else {
+        "重新检测 OCR"
+    };
 
     div()
         .size_full()
@@ -2674,6 +2819,12 @@ fn render_diagnostics_panel(app: &HexrsApp, cx: &mut Context<HexrsApp>) -> Div {
                             app_update_color,
                         ))
                         .child(diag_row_colored(
+                            "WinRT OCR 引擎",
+                            ocr_engine_label,
+                            ocr_engine_color,
+                        ))
+                        .child(diag_row("已装 OCR 语言", ocr_langs_label))
+                        .child(diag_row_colored(
                             "当前权限",
                             if diag.is_elevated {
                                 "管理员 (已提权)".to_owned()
@@ -2718,6 +2869,136 @@ fn render_diagnostics_panel(app: &HexrsApp, cx: &mut Context<HexrsApp>) -> Div {
                                 )
                             },
                         )
+                        .when(ocr_needs_pack, |card| {
+                            card.child(
+                                div()
+                                    .mt_1()
+                                    .p_2()
+                                    .rounded(px(3.0))
+                                    .bg(theme::warning_bg())
+                                    .border_1()
+                                    .border_color(theme::warning_border())
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(theme::warning_text())
+                                            .child("⚠ 缺少 Windows 中文 OCR 组件"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::text_primary())
+                                            .child("缺少系统中文 OCR 语言包会导致局内海克斯选牌、加载页排卡与 Tab 行序识别停用。请打开 Windows 语言设置安装「中文(简体，中国)」OCR 组件，或以管理员 PowerShell 执行以下命令后重新检测："),
+                                    )
+                                    .when_some(ocr_error_detail.clone(), |box_el, detail| {
+                                        box_el.child(
+                                            div()
+                                                .text_size(px(10.0))
+                                                .font_family(theme::MONO_FONT)
+                                                .text_color(theme::text_muted())
+                                                .child(format!("技术诊断: {detail}")),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .p(px(6.0))
+                                            .rounded(px(3.0))
+                                            .bg(theme::canvas_bg())
+                                            .border_1()
+                                            .border_color(theme::border_subtle())
+                                            .text_size(px(10.5))
+                                            .font_family(theme::MONO_FONT)
+                                            .text_color(theme::text_primary())
+                                            .child(INSTALL_ZH_CN_OCR_PS_CMD),
+                                    )
+                                    .child(
+                                        div()
+                                            .mt_1()
+                                            .flex()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .id("open-win-lang-settings-btn")
+                                                    .flex_1()
+                                                    .cursor_pointer()
+                                                    .px_2()
+                                                    .py_1()
+                                                    .rounded(px(3.0))
+                                                    .bg(theme::card_elevated_bg())
+                                                    .border_1()
+                                                    .border_color(theme::warning_border())
+                                                    .hover(|s| s.bg(theme::bg_highlight()))
+                                                    .flex()
+                                                    .justify_center()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme::warning_text())
+                                                    .child("打开语言设置")
+                                                    .on_click(cx.listener(
+                                                        |this, _event, _window, _cx| {
+                                                            this.open_windows_language_settings();
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("copy-ocr-cmd-btn")
+                                                    .flex_1()
+                                                    .cursor_pointer()
+                                                    .px_2()
+                                                    .py_1()
+                                                    .rounded(px(3.0))
+                                                    .bg(theme::card_elevated_bg())
+                                                    .border_1()
+                                                    .border_color(theme::border_subtle())
+                                                    .hover(|s| s.bg(theme::bg_highlight()))
+                                                    .flex()
+                                                    .justify_center()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(if app.ocr_cmd_copied {
+                                                        theme::cyan()
+                                                    } else {
+                                                        theme::text_primary()
+                                                    })
+                                                    .child(copy_ocr_btn_label)
+                                                    .on_click(cx.listener(
+                                                        |this, _event, _window, cx| {
+                                                            this.copy_ocr_install_command(cx);
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("reprobe-ocr-btn")
+                                                    .flex_1()
+                                                    .cursor_pointer()
+                                                    .px_2()
+                                                    .py_1()
+                                                    .rounded(px(3.0))
+                                                    .bg(theme::cyan_dim())
+                                                    .border_1()
+                                                    .border_color(theme::border_cyan())
+                                                    .hover(|s| s.bg(theme::card_elevated_bg()))
+                                                    .flex()
+                                                    .justify_center()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme::cyan())
+                                                    .child(reprobe_ocr_btn_label)
+                                                    .on_click(cx.listener(
+                                                        |this, _event, _window, cx| {
+                                                            this.trigger_ocr_probe(cx);
+                                                        },
+                                                    )),
+                                            ),
+                                    ),
+                            )
+                        })
                         .when(!diag.is_elevated, |card| {
                             card.child(
                                 div()

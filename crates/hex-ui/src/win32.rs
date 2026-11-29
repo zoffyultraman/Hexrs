@@ -1526,6 +1526,57 @@ mod imp {
         }
         Ok(())
     }
+
+    /// Opens Windows Settings → Region & Language (`ms-settings:regionlanguage`).
+    pub fn open_windows_language_settings() -> Result<()> {
+        // SAFETY: Static UTF-16 literals are null-terminated and valid for `ShellExecuteW`.
+        let res = unsafe {
+            ShellExecuteW(
+                None,
+                w!("open"),
+                w!("ms-settings:regionlanguage"),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (res.0 as isize) <= 32 {
+            anyhow::bail!(
+                "failed to open Windows language settings (ShellExecuteW code={})",
+                res.0 as isize
+            );
+        }
+        Ok(())
+    }
+
+    /// Copies UTF-8 text into the Windows clipboard via hidden `clip.exe` without flashing a console.
+    pub fn copy_text_to_clipboard(text: &str) -> Result<()> {
+        use std::io::Write;
+        use std::os::windows::process::CommandExt;
+        use std::process::Stdio;
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let mut child = Command::new("clip.exe")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .context("failed to spawn clip.exe")?;
+
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(text.as_bytes())
+                .context("failed to write text to clip.exe stdin")?;
+        }
+
+        let status = child.wait().context("failed to wait for clip.exe")?;
+        if !status.success() {
+            anyhow::bail!("clip.exe exited with status {status}");
+        }
+        Ok(())
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -1654,13 +1705,26 @@ mod imp {
         tracing::info!(url = trimmed, "open_url requested on non-Windows");
         Ok(())
     }
+
+    /// Non-Windows stub for `open_windows_language_settings`.
+    pub fn open_windows_language_settings() -> Result<()> {
+        tracing::info!("open_windows_language_settings requested on non-Windows");
+        Ok(())
+    }
+
+    /// Non-Windows stub for `copy_text_to_clipboard`.
+    pub fn copy_text_to_clipboard(text: &str) -> Result<()> {
+        tracing::info!(len = text.len(), "copy_text_to_clipboard requested on non-Windows");
+        Ok(())
+    }
 }
 
 pub use imp::{
-    apply_window_command, default_preview_game_rect, default_preview_lobby_rect,
-    find_league_game_window, find_league_lobby_window, is_game_window_foreground,
-    is_lobby_window_foreground, is_tab_scoreboard_hotkey_pressed, open_data_directory,
-    open_log_file, open_url, relaunch_as_administrator, window_hwnd_raw, window_scale_for_hwnd,
+    apply_window_command, copy_text_to_clipboard, default_preview_game_rect,
+    default_preview_lobby_rect, find_league_game_window, find_league_lobby_window,
+    is_game_window_foreground, is_lobby_window_foreground, is_tab_scoreboard_hotkey_pressed,
+    open_data_directory, open_log_file, open_url, open_windows_language_settings,
+    relaunch_as_administrator, window_hwnd_raw, window_scale_for_hwnd,
 };
 
 #[cfg(test)]

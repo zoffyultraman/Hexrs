@@ -10,6 +10,84 @@ const BAND_Y_MAX: f32 = 0.72;
 const ROW_CLUSTER_Y_TOL: f32 = 0.08;
 const CARD_SEPARATION_X_MIN: f32 = 0.12;
 
+/// Elevated PowerShell one-liner that installs the Windows Simplified Chinese OCR capability.
+pub const INSTALL_ZH_CN_OCR_PS_CMD: &str =
+    r#"Add-WindowsCapability -Online -Name "Language.OCR~~~zh-CN~0.0.1.0""#;
+
+/// Diagnostic snapshot of the local Windows Runtime (`Windows.Media.Ocr`) engine environment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OcrEnvironmentStatus {
+    pub active_language: Option<String>,
+    pub available_languages: Vec<String>,
+    pub is_chinese_ready: bool,
+    pub ro_init_status: String,
+    pub error_detail: Option<String>,
+}
+
+impl OcrEnvironmentStatus {
+    /// Returns `true` when Windows Simplified/Traditional Chinese OCR is unavailable.
+    pub fn needs_chinese_ocr_pack(&self) -> bool {
+        !self.is_chinese_ready
+    }
+
+    /// Returns a concise Chinese UI status label describing OCR readiness.
+    pub fn summary_text(&self) -> String {
+        if self.is_chinese_ready {
+            format!("已就绪 ({})", self.active_language.as_deref().unwrap_or("zh"))
+        } else if let Some(ref lang) = self.active_language {
+            format!("缺少中文 OCR (当前仅 {lang})")
+        } else {
+            "不可用 (缺少 Windows 中文 OCR 组件)".to_owned()
+        }
+    }
+
+    /// Formats the installed OCR language list for diagnostics display.
+    pub fn available_languages_display(&self) -> String {
+        if self.available_languages.is_empty() {
+            "无 (未安装任何 Windows OCR 语言包)".to_owned()
+        } else {
+            self.available_languages.join(", ")
+        }
+    }
+}
+
+/// Returns `true` when `tag` is a Chinese BCP-47 language tag (`zh*`).
+pub fn is_chinese_language_tag(tag: &str) -> bool {
+    tag.trim().to_ascii_lowercase().starts_with("zh")
+}
+
+/// Ranks Chinese BCP-47 OCR language tags from most preferred Simplified Chinese (`0`) to fallback (`3`).
+pub fn chinese_language_priority(tag: &str) -> Option<u8> {
+    let lower = tag.trim().to_ascii_lowercase();
+    if matches!(lower.as_str(), "zh-hans-cn" | "zh-cn") {
+        Some(0)
+    } else if lower.starts_with("zh-hans") {
+        Some(1)
+    } else if lower == "zh-sg" {
+        Some(2)
+    } else if lower.starts_with("zh") {
+        Some(3)
+    } else {
+        None
+    }
+}
+
+/// Filters `available` to Chinese BCP-47 tags sorted deterministically by `(priority, original_index)`.
+pub fn sort_chinese_language_tags(available: &[String]) -> Vec<String> {
+    let mut indexed: Vec<(u8, usize, &str)> = available
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, tag)| {
+            chinese_language_priority(tag).map(|prio| (prio, idx, tag.as_str()))
+        })
+        .collect();
+    indexed.sort_by_key(|&(prio, idx, _)| (prio, idx));
+    indexed
+        .into_iter()
+        .map(|(_, _, tag)| tag.to_owned())
+        .collect()
+}
+
 /// Single recognized text line and its full-frame normalized center coordinates (`0.0..=1.0`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct OcrLineHit {
@@ -1009,6 +1087,8 @@ pub fn align_tab_column_from_ocr(
 
 #[cfg(target_os = "windows")]
 mod win_ocr {
+    use std::collections::HashSet;
+
     use windows::core::h;
     use windows::Globalization::Language;
     use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapPixelFormat, SoftwareBitmap};
@@ -1016,7 +1096,9 @@ mod win_ocr {
     use windows::Storage::Streams::DataWriter;
     use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
 
-    use super::OcrLineHit;
+    use super::{
+        chinese_language_priority, is_chinese_language_tag, OcrEnvironmentStatus, OcrLineHit,
+    };
 
     const CROP_X_START: f32 = 0.0;
     const CROP_X_END: f32 = 1.0;
@@ -1024,7 +1106,7 @@ mod win_ocr {
     const CROP_Y_END: f32 = 0.68;
 
     /// Native Windows Runtime OCR recognizer (`Windows.Media.Ocr.OcrEngine`) scoped to the
-    /// current thread (must be initialized on the WGC capture callback thread).
+    /// current thread (must be initialized on a background MTA/capture thread, never GPUI main).
     pub struct WinOcrRecognizer {
         engine: OcrEngine,
         language_tag: String,
@@ -1032,40 +1114,189 @@ mod win_ocr {
     }
 
     impl WinOcrRecognizer {
+        /// Initializes WinRT MTA and probes installed OCR languages in deterministic Chinese-first order.
+        pub fn try_init() -> (Option<Self>, OcrEnvironmentStatus) {
+            // SAFETY: Safe to initialize WinRT apartment on a dedicated background/capture thread.
+            let ro_init_status = match unsafe { RoInitialize(RO_INIT_MULTITHREADED) } {
+                Ok(()) => "S_OK".to_owned(),
+                Err(e) => format!("0x{:08X} ({e})", e.code().0 as u32),
+            };
+
+            let mut available_lang_objs: Vec<(String, Language)> = Vec::new();
+            let mut available_languages: Vec<String> = Vec::new();
+            let mut attempts_log: Vec<String> = Vec::new();
+
+            match OcrEngine::AvailableRecognizerLanguages() {
+                Ok(langs) => {
+                    for lang in langs {
+                        if let Ok(tag) = lang.LanguageTag() {
+                            let tag_str = tag.to_string();
+                            available_languages.push(tag_str.clone());
+                            available_lang_objs.push((tag_str, lang));
+                        }
+                    }
+                }
+                Err(e) => {
+                    attempts_log.push(format!(
+                        "AvailableRecognizerLanguages=0x{:08X} ({e})",
+                        e.code().0 as u32
+                    ));
+                }
+            }
+
+            let mut tried_tags: HashSet<String> = HashSet::new();
+            let mut created_engine: Option<OcrEngine> = None;
+
+            // (a) Try installed Chinese OCR languages ordered by `(priority, original_index)`.
+            let mut chinese_candidates: Vec<(u8, usize)> = available_lang_objs
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, (tag, _))| {
+                    chinese_language_priority(tag).map(|prio| (prio, idx))
+                })
+                .collect();
+            chinese_candidates.sort_by_key(|&(prio, idx)| (prio, idx));
+
+            for (_, idx) in chinese_candidates {
+                let (ref tag, ref lang) = available_lang_objs[idx];
+                let norm = tag.trim().to_ascii_lowercase();
+                if !tried_tags.insert(norm) {
+                    continue;
+                }
+                match OcrEngine::TryCreateFromLanguage(lang) {
+                    Ok(engine) => {
+                        created_engine = Some(engine);
+                        break;
+                    }
+                    Err(e) => {
+                        attempts_log.push(format!(
+                            "TryCreateFromLanguage({tag})=0x{:08X} ({e})",
+                            e.code().0 as u32
+                        ));
+                    }
+                }
+            }
+
+            // (b) Explicit Simplified Chinese BCP-47 fallbacks not yet attempted.
+            if created_engine.is_none() {
+                for (label, h_tag) in [
+                    ("zh-Hans-CN", h!("zh-Hans-CN")),
+                    ("zh-Hans", h!("zh-Hans")),
+                    ("zh-CN", h!("zh-CN")),
+                ] {
+                    if !tried_tags.insert(label.to_ascii_lowercase()) {
+                        continue;
+                    }
+                    match Language::CreateLanguage(h_tag)
+                        .and_then(|l| OcrEngine::TryCreateFromLanguage(&l))
+                    {
+                        Ok(engine) => {
+                            created_engine = Some(engine);
+                            break;
+                        }
+                        Err(e) => {
+                            attempts_log.push(format!(
+                                "CreateLanguage({label})=0x{:08X} ({e})",
+                                e.code().0 as u32
+                            ));
+                        }
+                    }
+                }
+            }
+
+            // (c) Fallback to Windows user profile languages.
+            if created_engine.is_none() {
+                match OcrEngine::TryCreateFromUserProfileLanguages() {
+                    Ok(engine) => {
+                        created_engine = Some(engine);
+                    }
+                    Err(e) => {
+                        attempts_log.push(format!(
+                            "TryCreateFromUserProfileLanguages=0x{:08X} ({e})",
+                            e.code().0 as u32
+                        ));
+                    }
+                }
+            }
+
+            // (d) Last resort: first remaining available recognizer language.
+            if created_engine.is_none() {
+                for (tag, lang) in &available_lang_objs {
+                    let norm = tag.trim().to_ascii_lowercase();
+                    if !tried_tags.insert(norm) {
+                        continue;
+                    }
+                    match OcrEngine::TryCreateFromLanguage(lang) {
+                        Ok(engine) => {
+                            created_engine = Some(engine);
+                            break;
+                        }
+                        Err(e) => {
+                            attempts_log.push(format!(
+                                "TryCreateFromLanguage({tag})=0x{:08X} ({e})",
+                                e.code().0 as u32
+                            ));
+                        }
+                    }
+                    break;
+                }
+            }
+
+            if let Some(engine) = created_engine {
+                let language_tag = engine
+                    .RecognizerLanguage()
+                    .and_then(|l| l.LanguageTag())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|_| "unknown".to_owned());
+                let is_chinese_ready = is_chinese_language_tag(&language_tag);
+                let error_detail = if is_chinese_ready {
+                    None
+                } else if attempts_log.is_empty() {
+                    Some(format!(
+                        "ro_init={ro_init_status}; 系统未安装中文 OCR 语言包 (当前引擎语言: {language_tag})"
+                    ))
+                } else {
+                    Some(format!(
+                        "ro_init={ro_init_status}; {}",
+                        attempts_log.join("; ")
+                    ))
+                };
+
+                let status = OcrEnvironmentStatus {
+                    active_language: Some(language_tag.clone()),
+                    available_languages: available_languages.clone(),
+                    is_chinese_ready,
+                    ro_init_status,
+                    error_detail,
+                };
+                return (
+                    Some(Self {
+                        engine,
+                        language_tag,
+                        available_languages,
+                    }),
+                    status,
+                );
+            }
+
+            let detail = if attempts_log.is_empty() {
+                "AvailableRecognizerLanguages 为空".to_owned()
+            } else {
+                attempts_log.join("; ")
+            };
+            let status = OcrEnvironmentStatus {
+                active_language: None,
+                available_languages,
+                is_chinese_ready: false,
+                ro_init_status: ro_init_status.clone(),
+                error_detail: Some(format!("ro_init={ro_init_status}; {detail}")),
+            };
+            (None, status)
+        }
+
         /// Initializes WinRT MTA and creates a Chinese/user-profile `OcrEngine`.
         pub fn new() -> Option<Self> {
-            // SAFETY: Safe to initialize WinRT apartment on the calling capture thread.
-            let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
-
-            let engine = Language::CreateLanguage(h!("zh-Hans"))
-                .and_then(|lang| OcrEngine::TryCreateFromLanguage(&lang))
-                .or_else(|_| {
-                    Language::CreateLanguage(h!("zh-CN"))
-                        .and_then(|lang| OcrEngine::TryCreateFromLanguage(&lang))
-                })
-                .or_else(|_| OcrEngine::TryCreateFromUserProfileLanguages())
-                .ok()?;
-
-            let language_tag = engine
-                .RecognizerLanguage()
-                .and_then(|l| l.LanguageTag())
-                .map(|s| s.to_string())
-                .unwrap_or_else(|_| "unknown".to_owned());
-
-            let available_languages = OcrEngine::AvailableRecognizerLanguages()
-                .map(|langs| {
-                    langs
-                        .into_iter()
-                        .filter_map(|l| l.LanguageTag().ok().map(|s| s.to_string()))
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-
-            Some(Self {
-                engine,
-                language_tag,
-                available_languages,
-            })
+            Self::try_init().0
         }
 
         /// Returns the BCP-47 language tag actually active on the underlying `OcrEngine`.
@@ -1080,7 +1311,7 @@ mod win_ocr {
 
         /// Returns `true` when the active OCR engine language is Chinese (`zh-*`).
         pub fn is_chinese(&self) -> bool {
-            self.language_tag.to_ascii_lowercase().starts_with("zh")
+            is_chinese_language_tag(&self.language_tag)
         }
 
         /// Crops a normalized rectangle (`x_start..x_end`, `y_start..y_end`), optionally applies
@@ -1272,6 +1503,39 @@ mod win_ocr {
 
 #[cfg(target_os = "windows")]
 pub use win_ocr::WinOcrRecognizer;
+
+/// Probes the local Windows Runtime OCR engine and installed languages synchronously.
+///
+/// Must be called from a dedicated background thread (never on the GPUI STA main thread).
+pub fn probe_ocr_environment() -> OcrEnvironmentStatus {
+    #[cfg(target_os = "windows")]
+    {
+        win_ocr::WinOcrRecognizer::try_init().1
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        OcrEnvironmentStatus {
+            active_language: None,
+            available_languages: Vec::new(),
+            is_chinese_ready: false,
+            ro_init_status: "non-windows".to_owned(),
+            error_detail: Some("WinRT OCR 仅支持 Windows".to_owned()),
+        }
+    }
+}
+
+/// Spawns a dedicated background thread (`hex-vision-ocr-probe`) to probe WinRT OCR readiness.
+pub fn spawn_ocr_environment_probe(tx: crossbeam_channel::Sender<OcrEnvironmentStatus>) {
+    if let Err(err) = std::thread::Builder::new()
+        .name("hex-vision-ocr-probe".to_owned())
+        .spawn(move || {
+            let status = probe_ocr_environment();
+            let _ = tx.send(status);
+        })
+    {
+        tracing::debug!(error = %err, "failed to spawn hex-vision-ocr-probe thread");
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -2192,5 +2456,83 @@ mod tests {
             .expect("partial 3-player loading row at cols [0, 3, 4] should align");
         assert_eq!(order, vec![2, 0, 1]);
         assert_eq!(matched_cols, 3);
+    }
+
+    #[test]
+    fn prioritizes_chinese_ocr_language_tags_deterministically() {
+        assert!(is_chinese_language_tag("zh-Hans-CN"));
+        assert!(is_chinese_language_tag("  ZH-cn "));
+        assert!(!is_chinese_language_tag("en-US"));
+        assert!(!is_chinese_language_tag(""));
+
+        assert_eq!(chinese_language_priority("zh-Hans-CN"), Some(0));
+        assert_eq!(chinese_language_priority("zh-CN"), Some(0));
+        assert_eq!(chinese_language_priority("zh-Hans-SG"), Some(1));
+        assert_eq!(chinese_language_priority("zh-Hans"), Some(1));
+        assert_eq!(chinese_language_priority("zh-SG"), Some(2));
+        assert_eq!(chinese_language_priority("zh-Hant-TW"), Some(3));
+        assert_eq!(chinese_language_priority("en-US"), None);
+
+        let available = vec![
+            "en-US".to_owned(),
+            "zh-Hant-TW".to_owned(),
+            "zh-SG".to_owned(),
+            "zh-Hans-HK".to_owned(),
+            "zh-CN".to_owned(),
+            "zh-Hans-CN".to_owned(),
+            "ja-JP".to_owned(),
+        ];
+        assert_eq!(
+            sort_chinese_language_tags(&available),
+            vec![
+                "zh-CN".to_owned(),
+                "zh-Hans-CN".to_owned(),
+                "zh-Hans-HK".to_owned(),
+                "zh-SG".to_owned(),
+                "zh-Hant-TW".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn formats_ocr_environment_status_summaries() {
+        let ready = OcrEnvironmentStatus {
+            active_language: Some("zh-Hans-CN".to_owned()),
+            available_languages: vec!["en-US".to_owned(), "zh-Hans-CN".to_owned()],
+            is_chinese_ready: true,
+            ro_init_status: "S_OK".to_owned(),
+            error_detail: None,
+        };
+        assert!(!ready.needs_chinese_ocr_pack());
+        assert_eq!(ready.summary_text(), "已就绪 (zh-Hans-CN)");
+        assert_eq!(ready.available_languages_display(), "en-US, zh-Hans-CN");
+
+        let english_only = OcrEnvironmentStatus {
+            active_language: Some("en-US".to_owned()),
+            available_languages: vec!["en-US".to_owned()],
+            is_chinese_ready: false,
+            ro_init_status: "S_OK".to_owned(),
+            error_detail: Some("missing zh".to_owned()),
+        };
+        assert!(english_only.needs_chinese_ocr_pack());
+        assert_eq!(english_only.summary_text(), "缺少中文 OCR (当前仅 en-US)");
+        assert_eq!(english_only.available_languages_display(), "en-US");
+
+        let unavailable = OcrEnvironmentStatus {
+            active_language: None,
+            available_languages: Vec::new(),
+            is_chinese_ready: false,
+            ro_init_status: "0x80010106".to_owned(),
+            error_detail: Some("empty".to_owned()),
+        };
+        assert!(unavailable.needs_chinese_ocr_pack());
+        assert_eq!(
+            unavailable.summary_text(),
+            "不可用 (缺少 Windows 中文 OCR 组件)"
+        );
+        assert_eq!(
+            unavailable.available_languages_display(),
+            "无 (未安装任何 Windows OCR 语言包)"
+        );
     }
 }
