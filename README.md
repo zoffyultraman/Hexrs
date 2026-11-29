@@ -4,10 +4,10 @@
 
 **面向《英雄联盟》海克斯大乱斗（ARAM Mayhem / KIWI）与斗魂竞技场（Arena）的极轻量级桌面辅助工具**
 
-基于 **Rust + GPUI** 原生 GPU 加速架构打造 · 零遮挡选人决策 · V2 战力评分与开黑识别 · 3/4 卡海克斯实时 OCR 评分
+基于 **Rust + GPUI** 原生 GPU 加速架构打造 · 零遮挡选人决策 · 加载 10 人战力总览 · 局内长按 `Tab` 战绩面板 · 3/4 卡海克斯实时 OCR 评分
 
 <p>
-  <a href="https://github.com/zoffyultraman/Hexrs/releases"><img src="https://img.shields.io/github/v/release/zoffyultraman/Hexrs?include_prereleases&label=Release&color=F0C46C&style=flat-square" alt="Latest Release" /></a>
+  <a href="https://github.com/zoffyultraman/Hexrs/releases"><img src="https://img.shields.io/github/v/release/zoffyultraman/Hexrs?label=Release&color=F0C46C&style=flat-square" alt="Latest Release" /></a>
   <a href="https://github.com/zoffyultraman/Hexrs/actions/workflows/build.yml"><img src="https://img.shields.io/github/actions/workflow/status/zoffyultraman/Hexrs/build.yml?branch=main&label=Windows%20x86_64&style=flat-square" alt="Build Status" /></a>
   <img src="https://img.shields.io/badge/Platform-Windows%20x86__64-0078D6?style=flat-square" alt="Platform Windows x86_64" />
   <img src="https://img.shields.io/badge/Rust%20%2B%20GPUI-0.2.2-DEA584?style=flat-square" alt="Rust + GPUI" />
@@ -47,7 +47,7 @@
     <td width="50%" align="center">
       <img src="./docs/images/in-game-augments.jpg" alt="局内三卡海克斯实时 OCR 评分条" width="100%" />
       <br />
-      <sub><strong>局内海克斯 3/4 卡实时 OCR 评分</strong>：按需抓屏自动对齐每张海克斯卡牌正上方，展示英雄搭配梯度、胜率、选取率与低样本刷新提醒</sub>
+      <sub><strong>局内海克斯 3/4 卡实时 OCR 评分</strong>：按需抓屏自动对齐每张海克斯卡牌正上方，展示英雄搭配梯度、胜率、选取率、最优 <strong>★ 推荐</strong> 与低样本刷新提醒</sub>
     </td>
   </tr>
 </table>
@@ -56,7 +56,7 @@
 
 ## 核心特性
 
-Hexrs 围绕 **“不干扰操作、平时零开销、信息一眼即懂”** 三个目标设计，覆盖**选人决策**与**局内对局**全流程：
+Hexrs 围绕 **“不干扰操作、平时零开销、信息一眼即懂”** 三个目标设计，完整覆盖 **选人决策 → 加载 10 人总览 → 局内实战（出装 / 海克斯 / Tab 战绩）** 全流程：
 
 ### 1. 选人阶段（Champ Select）· 四窗协同，绝不遮挡客户端交互
 
@@ -64,23 +64,33 @@ Hexrs 围绕 **“不干扰操作、平时零开销、信息一眼即懂”** �
 
 | 悬浮模块 | 位置 | 核心能力 |
 | :--- | :--- | :--- |
-| **左侧吸附侧边栏** | 客户端左侧边缘（`320px`） | 全队英雄与备选池（Top 12）胜率排行、Top 5 搭档推荐与阵容短板诊断（缺法伤/前排/硬控）、自动展开当前英雄核心海克斯 Top 3 与**推荐六神装**、开黑车队摘要卡片 |
+| **左侧吸附侧边栏** | 客户端左侧边缘（`320px`） | 全队英雄与备选池（Top 12）胜率排行、Top 5 搭档推荐与阵容短板诊断（缺法伤/前排/硬控）、自动展开当前英雄核心海克斯 Top 3 与**推荐六神装**、开黑车队摘要卡片；顶栏内置版本号与新版本跳转标签，并在缺少系统中文 OCR 时展示紧凑告警条 |
 | **海克斯渐变队友微 HUD** | 左侧 5 名队友卡右侧（`110~125px`） | GPUI 原生平滑线性渐变暗底 + 最右侧 `3px` 梯队色条；第 1 行去框展示梯度徽章与 `Consolas` 加粗胜率；第 2 行以极简玩家剪影图标区分 V2 战力分与称号；第 3 行以 `16px` 幽灵微胶囊并排显示开黑（`● 黑1`）、上局 **`★ MVP`** 与 `N连胜`/`N连败` |
 | **备选池无缝铭牌底座** | 顶部 10 格备选池头像正下方 | `16~18px` 瘦身铭牌 `0px` 无缝紧贴头像底边、**零像素覆盖头像点击区**；顶部直角 + 底部 `2px` 微圆角 + `2px` 梯队色底线（`S+`/`S` 高光描边），余光一扫即锁定强力英雄 |
 | **中央选卡徽章条** | 2 张 / 3 张选英雄卡正下方 | 通过 LCU `subset-champion-list` 实时读取海克斯大乱斗 2 卡或 3 卡（自动适配第 3 张天选卡居中排列），在卡牌下方空白区渲染评级、英雄名与胜率，**零像素覆盖卡牌**，选定后立即隐藏 |
 
-### 2. 局内阶段（In-Game）· 六神装 HUD + 3/4 卡海克斯自适应识别
+### 2. 加载界面（Loading Screen）· 10 人战力总览与自动排卡对齐
 
-* **紧致六神装角落面板（`324×204`）**：2×3 六格推荐出装，永久鼠标穿透（`WS_EX_TRANSPARENT`），托盘一键切换**左上角 / 右上角**；结合 `Live Client Data API (127.0.0.1:2999)` 实时高亮已购装备。
-* **按需 WGC + WinRT 原生 OCR 动态 3/4 卡识别**：
-  * 结合 ARAM 等级节点（`3 / 7 / 11 / 15 / 21` 级）与开局/阵亡/泉水状态门控按需抓屏，平时完全休眠零帧率损耗；
+* **全分辨率比例对齐**：全窗口点击穿透贴合 `League of Legends.exe`（自适应 1080p / 2K / 4K），在双方 10 张英雄加载卡顶部展示英雄梯度、胜率、V2 综合评分与开黑 / `★ MVP` / 连胜连败标签；顶部中央 VS 概览栏汇总双方均分、开黑结构与连胜人数。
+* **OCR 自动校准卡序与精准控显**：通过 WinRT OCR 识别加载界面各列英雄与召唤师名，自动校准从左到右的真实卡片顺序；结合 Live API 对局计时推进与 `GameStart` 事件精准控制隐藏时机，避免加载尚未完成时提前消失。
+
+### 3. 局内阶段（In-Game）· 可折叠出装 HUD + 海克斯选卡条 + 长按 `Tab` 双侧战绩
+
+* **右上角可折叠六神装 HUD（展开 `324×204` / 收起 `324×46`）**：默认停靠右上角（托盘可一键切左上角），标题栏支持一键**「收起 / 展开」**；融合 `Live Client Data API (127.0.0.1:2999)`、原始英雄名与 LCU 局内名单精准锁定当前英雄（兼容对局中途启动 Hexrs），2×3 六格推荐出装实时高亮已购装备。
+* **长按 `Tab` 左右双侧 10 人战绩面板**：采用无全局钩子状态轮询（自动忽略 `Alt+Tab` / `Ctrl+Tab` / `Win+Tab`），长按 `Tab` 即在原生战绩框左右外侧逐行对齐展示双方 10 人英雄强度与 V2 战力评分，松手即隐、完全点击穿透不挡操作；融合 Live API 与 LCU 评分完整兼容**主播模式 / 匿名对手**，并借助 2× 放大 OCR 自动校准行序。
+* **按需 WGC + WinRT 原生 OCR 动态 3/4 卡海克斯评分条**：
+  * 结合 ARAM 等级节点（`3 / 7 / 11 / 15 / 21` 级）与开局 / 阵亡 / 泉水状态门控按需抓屏，平时完全休眠零帧率损耗；
   * 自动兼容常规 **3 张海克斯卡** 与特殊乐队机制（如“音乐大师 烬”出现的 **4 张海克斯卡**），支持单字/双字/折行标题识别与单卡漏字插值补位；
-  * 在每张海克斯卡牌正上方动态对齐渲染评分条，展示**英雄搭配梯度、平滑胜率、选取率**与金色 **`⚡ 完美协同`**（Lift 协同提醒）；当该英雄对该海克斯样本量过低（`< 30` 场或无统计）时直接以琥珀色提示 **`样本量过低，建议刷新`**。
+  * 在每张海克斯卡牌正上方动态对齐渲染高对比度紧凑卡片（`46 DIP`），展示**英雄搭配梯度、平滑胜率、选取率**并以金框 + 金色 **`★ 推荐`** 角标高亮最优选项；当该英雄对该海克斯样本量过低（`< 30` 场或无统计）时提示 **`⚠ 数据过少 · 建议刷新`**。
+* **前台焦点门控**：切屏离开游戏或客户端至桌面、浏览器等其他软件时，自动隐藏叠加层，绝不遮挡日常桌面窗口。
 
-### 3. 极简便携与静默热更新
+### 4. 极简便携、内置更新检测与运行诊断
 
 * **绿色便携目录**：无需安装运行库，运行时数据（`meta.db`、图标缓存、`rating_titles.json`、`hexrs.log`）默认保存在 `Hexrs.exe` 同级 `data/` 目录（若目录只读则自动回退至 `%LOCALAPPDATA%\Hexrs`）。
-* **静默增量更新**：后台基于 `manifest.json` + SHA-256 校验 + `Zstd` 压缩包原子热更新 `meta.db`，系统托盘支持一键检查更新、切换角标位置、打开数据目录/日志及以管理员身份重启。
+* **数据热更新 + 客户端版本检测双通道**：
+  * 后台基于 `manifest.json` + SHA-256 校验 + `Zstd` 压缩包原子热更新 `meta.db`；
+  * 客户端内置版本号展示与 **GitHub Releases 自动更新检测**（托盘菜单、选人侧边栏与诊断面板均可手动检查并一键跳转下载；正式版仅追踪正式版通道）。
+* **Windows 中文 OCR 启动自检与运行诊断面板**：启动即在独立后台线程检测系统 `Windows.Media.Ocr` 中文语言包，缺失时在托盘菜单、选人侧边栏和诊断面板主动提示，并提供 **「打开语言设置」「复制安装命令」「重新检测 OCR」** 一键修复按钮；诊断面板同时支持无需对局即可体验的 5 种 UI 快速预览模式。
 
 ---
 
@@ -90,7 +100,7 @@ Hexrs 围绕 **“不干扰操作、平时零开销、信息一眼即懂”** �
 
 * **主通道（SGP）**：自动识别国服全部腾讯大区与外服节点，使用客户端本地 `/entitlements/v1/token` 令牌携带 **`tag=q_2400`** 一次请求拉满最近 **20 场纯海克斯大乱斗** 对局（不掺杂排位/匹配/云顶），且单次响应自带全员 10 人数据。
 * **兜底通道（LCU）**：当 SGP 节点或令牌暂不可用时自动无缝降级到本地 LCU 接口拉取并在客户端按 `queueId == 2400 || gameMode == "KIWI"` 过滤。
-* **样本与隐私规则**：自动剔除 `< 300s` 重开/秒投局；有效样本 `< 3` 场显示 `样本少`；国服私密生涯（401/403）统一显示灰色 **`隐藏`** 徽章。
+* **样本与隐私规则**：自动剔除 `< 300s` 重开/秒投局；有效样本 `< 3` 场显示 `样本少`；国服私密生涯（401/403）及局内主播模式匿名对手统一显示灰色 **`隐藏`** 徽章。
 
 ### 2. V2 五维 100 分自适应评分模型
 
@@ -114,9 +124,12 @@ Hexrs 围绕 **“不干扰操作、平时零开销、信息一眼即懂”** �
 
 ## 下载与快速上手
 
-> **架构提示**：目前仅支持 **Windows x86_64（64 位）** 架构，暂不支持 ARM64 或 32 位系统。
+> **运行环境要求**：
+> * **系统架构**：仅支持 **Windows 10 / 11 x86_64（64 位）**，暂不支持 ARM64 或 32 位系统。
+> * **游戏显示模式**：局内请设为**无边框窗口化**（确保海克斯选卡评分条与 `Tab` 战绩面板正常置顶且不挡点击）。
+> * **中文 OCR 组件**：局内海克斯选牌、加载排卡和 `Tab` 行序校准依赖系统自带的 **Windows 简体中文 OCR 组件**（标准简体中文 Windows 默认自带；精简版 / LTSC / 英文系统若缺失，客户端会在托盘与诊断面板主动提示修复方法）。
 
-1. 前往仓库 [Releases](https://github.com/zoffyultraman/Hexrs/releases) 页面下载最新压缩包（如 `Hexrs-v0.0.1-windows-x86_64.zip`）。
+1. 前往仓库 [Releases](https://github.com/zoffyultraman/Hexrs/releases) 页面下载最新正式版压缩包（如 `Hexrs-v0.0.1-windows-x86_64.zip`）。
 2. 解压后得到自带完整根目录的便携文件夹 `Hexrs/`：
    ```text
    Hexrs/
@@ -128,7 +141,7 @@ Hexrs 围绕 **“不干扰操作、平时零开销、信息一眼即懂”** �
        ├── version.txt           # 本地数据库版本号
        └── rating_titles.json    # 自定义召唤师称号梯度配置（支持热加载）
    ```
-3. 双击 `Hexrs/Hexrs.exe` 启动，程序常驻系统托盘；打开《英雄联盟》客户端进入选人或对局后将自动切换工作模式。
+3. 双击 `Hexrs/Hexrs.exe` 启动，程序常驻系统托盘；打开《英雄联盟》客户端进入选人、加载或对局后将自动切换工作模式，局内长按 `Tab` 键即可查看双方 10 人实时战绩评分。
 
 ### 自定义称号梯度
 
@@ -152,12 +165,24 @@ Hexrs 围绕 **“不干扰操作、平时零开销、信息一眼即懂”** �
 <summary><strong>常见问题排查、环境变量与源码构建说明（点击展开）</strong></summary>
 
 #### 1. 常见问题排查
+* **海克斯选牌不显示梯度/胜率（或客户端提示缺少 Windows 中文 OCR）**：
+  * 原因：精简版 / LTSC / 英文版 Windows 可能未安装简体中文 `Windows.Media.Ocr` 可选功能组件，导致海克斯选牌、加载排卡与 `Tab` 行序 OCR 无法启动。
+  * 修复：在托盘右键打开 **显示诊断面板**，可直接点击 **「打开语言设置」** 补装简体中文语言功能，或点击 **「复制安装命令」** 后在**管理员 PowerShell** 中运行：
+    ```powershell
+    Add-WindowsCapability -Online -Name "Language.OCR~~~zh-CN~0.0.1.0"
+    ```
+  * 验证已安装 OCR 语言列表（确认包含 `zh-Hans-CN` 后重启 Hexrs 或点击诊断面板 **「重新检测 OCR」**）：
+    ```powershell
+    [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType=WindowsRuntime]::AvailableRecognizerLanguages | Select-Object LanguageTag, DisplayName
+    ```
 * **局内悬浮窗被游戏遮挡**：请将游戏内视频显示模式设为**无边框窗口化**（独占全屏会阻止系统级置顶悬浮窗绘制）。
-* **国服 / WeGame 下无法识别选人界面**：若客户端以管理员权限启动，请右键托盘选择**“以管理员身份运行”**（或打开诊断面板点击 UAC 提权按钮）。
-* **Windows Defender / 安全软件误报**：内测版便携 `.exe` 暂未配置商业代码签名证书；所有发布产物均由本仓库 GitHub Actions 公开源码自动编译，核对发布记录后可手动加入信任白名单。
+* **局内 `Tab` 战绩面板轻微偏移**：请确认游戏内设置的 **界面缩放（HUD Scale）** 保持默认 `100%`（所有定位均按游戏窗口宽高比例自适应 1080p / 2K / 4K）。
+* **国服 / WeGame 下无法识别选人界面**：若客户端以管理员权限启动，请右键托盘选择**“以管理员身份重启 (UAC)”**（或打开诊断面板点击提权按钮）。
+* **Windows Defender / 安全软件误报**：开源便携 `.exe` 暂未配置商业代码签名证书；所有发布产物均由本仓库 GitHub Actions 公开源码自动编译，核对发布记录后可手动加入信任白名单。
 
 #### 2. 可选环境变量
-* `HEXRS_MANIFEST_URL`：自定义热更新 `manifest.json` 地址（默认指向本仓库 `data` 分支）。
+* `HEXRS_MANIFEST_URL`：自定义数据热更新 `manifest.json` 地址（默认指向本仓库 `data` 分支）。
+* `HEXRS_RELEASES_API_URL`：自定义客户端版本更新检查的 GitHub Releases API 地址。
 * `HEXRS_TELEMETRY_URL`：配置匿名战绩众包上报接收端 URL（默认未配置，自动跳过网络上报）。
 
 #### 3. 从源码构建（Windows x86_64）
@@ -179,16 +204,16 @@ cargo build --release --target x86_64-pc-windows-msvc --bin Hexrs
 flowchart LR
     Core["hex-core
 LCU WS/REST · SGP q_2400 · Live API 2999
-V2 战力评分 · 并查集开黑 · 状态机"]
+10人加载/局内名单 · V2 评分与开黑 · 状态机"]
     Vision["hex-vision
-按需 WGC 抓屏 · ARAM 门控
-WinRT OCR 3/4卡识别 · pHash 兜底"]
+按需 WGC 抓屏 · ARAM 门控 · OCR 环境自检
+3/4卡海克斯 · 加载排卡 · Tab 2x放大对齐"]
     Data["hex-data
 内存 SQLite · 英雄/符文/六神装
-Zstd 静默热更新 · 脱敏 EOG 上报"]
+Zstd 热更新 · Releases 更新检测 · 脱敏 EOG"]
     UI["hex-ui (GPUI 0.2.2)
-左侧侧边栏 · 3条非阻塞选人窄条
-角落六神装 HUD · 3/4卡海克斯评分条"]
+选人侧边栏与3条窄条 · 加载10人条
+可折叠出装 HUD · 长按Tab双侧面板 · 诊断与托盘"]
 
     Core --> UI
     Vision --> UI
@@ -199,10 +224,10 @@ Zstd 静默热更新 · 脱敏 EOG 上报"]
 ```text
 Hexrs/
 ├── crates/
-│   ├── hex-core/        # 进程监控、LCU/SGP 双通道、Live API (2999)、V2 评分与开黑引擎、状态机
-│   ├── hex-vision/      # Windows.Graphics.Capture 按需抓屏、WinRT OCR 3/4卡识别、DCT-II pHash
-│   ├── hex-data/        # 内存只读 SQLite 引擎、六神装与协同推荐、Zstd 热更新、脱敏 EOG 上报
-│   └── hex-ui/          # GPUI 侧边栏、非阻塞选人窄条、六神装 HUD、海克斯评分卡、系统托盘
+│   ├── hex-core/        # 进程监控、LCU/SGP 双通道、Live API (2999)、10 人加载与局内名单、V2 评分与开黑、状态机
+│   ├── hex-vision/      # WGC 按需抓屏、WinRT OCR（海克斯/加载排卡/Tab 2x 放大对齐与环境自检）、DCT-II pHash
+│   ├── hex-data/        # 内存只读 SQLite 引擎、六神装与协同推荐、Zstd 热更新、GitHub Releases 更新检测、脱敏 EOG
+│   └── hex-ui/          # GPUI 选人侧边栏与窄条、加载 10 人总览、长按 Tab 双侧面板、可折叠出装 HUD、海克斯评分条、托盘与诊断
 ├── scripts/
 │   ├── fetch_cdragon.py # 拉取 CommunityDragon 英雄/装备/海克斯静态元数据与一致 pHash
 │   └── calc_meta.py     # 融合 czgreat/aramhex-data 生成平滑胜率、六神装、meta.db.zst 与 manifest.json
@@ -218,7 +243,7 @@ Hexrs/
 
 * **零侵入安全红线**：绝不读取游戏内存、绝不注入 DLL、绝不修改封包、绝不使用 `SetWindowsHookEx` 全局钩子、绝无任何自动点击或代操作行为。
 * **仅限官方与系统标准接口**：所有能力严格限定在官方本地接口（LCU / SGP / Live Client Data API）、`Windows.Graphics.Capture` 与系统原生 `Windows.Media.Ocr` 范围内。
-* **最小化本地隐私处理**：选人阶段查询的队友 PUUID 与战绩仅在**本地内存缓存 10 分钟**用于界面展示，绝不写入本地磁盘、绝不上传至任何服务器；可选的匿名 EOG 统计在反序列化阶段即彻底剥离所有召唤师名称、Riot ID、PUUID 与对局 ID。
+* **最小化本地隐私处理**：选人、加载与 `Tab` 阶段查询的队友/对手 PUUID、战绩及 OCR 识别文本仅在**本地内存中瞬时匹配与短暂缓存**，绝不写入 `hexrs.log`、绝不落盘、绝不上传至任何服务器；可选的匿名 EOG 统计在反序列化阶段即彻底剥离所有召唤师名称、Riot ID、PUUID 与对局 ID。
 
 ---
 
