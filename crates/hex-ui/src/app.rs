@@ -738,7 +738,12 @@ impl HexrsApp {
                 plan.situation_summary = Some("敌偏AP·需重伤".to_owned());
             }
             if !plan.items.iter().any(|i| i.situational_tag.is_some()) {
-                if let Some(item) = plan.items.get_mut(3).or_else(|| plan.items.last_mut()) {
+                let target_idx = if plan.items.len() > 3 {
+                    3
+                } else {
+                    plan.items.len().saturating_sub(1)
+                };
+                if let Some(item) = plan.items.get_mut(target_idx) {
                     item.situational_tag = Some("重伤".to_owned());
                 }
             }
