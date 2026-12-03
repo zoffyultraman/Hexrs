@@ -672,7 +672,8 @@ impl HexrsApp {
         self.preview_tab_scoreboard = false;
         self.clear_offered_augment_state();
         if mode == Some(AppMode::InGameOverlay) && self.live_game.is_none() {
-            self.populate_hero_hud_state(Some(PREVIEW_YASUO_HERO_ID), None, &[]);
+            self.populate_hero_hud_state(Some(PREVIEW_YASUO_HERO_ID), None, &[], None);
+            self.apply_preview_situational_demo();
         } else if mode.is_none() && self.mode != AppMode::InGameOverlay {
             self.clear_in_game_hud_state();
         }
@@ -686,7 +687,7 @@ impl HexrsApp {
         self.preview_loading_screen = false;
         self.preview_tab_scoreboard = false;
         if self.live_game.is_none() {
-            self.populate_hero_hud_state(Some(PREVIEW_YASUO_HERO_ID), None, &[]);
+            self.populate_hero_hud_state(Some(PREVIEW_YASUO_HERO_ID), None, &[], None);
         }
         let sample_ids: Vec<i32> = self
             .meta
@@ -724,10 +725,24 @@ impl HexrsApp {
         self.preview_tab_scoreboard = true;
         self.clear_offered_augment_state();
         if self.live_game.is_none() {
-            self.populate_hero_hud_state(Some(PREVIEW_YASUO_HERO_ID), None, &[]);
+            self.populate_hero_hud_state(Some(PREVIEW_YASUO_HERO_ID), None, &[], None);
+            self.apply_preview_situational_demo();
         }
         self.reset_window_sync_cache();
         cx.notify();
+    }
+
+    fn apply_preview_situational_demo(&mut self) {
+        if let Some(plan) = self.dynamic_build.as_mut() {
+            if plan.situation_summary.is_none() {
+                plan.situation_summary = Some("敌偏AP·需重伤".to_owned());
+            }
+            if !plan.items.iter().any(|i| i.situational_tag.is_some()) {
+                if let Some(item) = plan.items.get_mut(3).or_else(|| plan.items.last_mut()) {
+                    item.situational_tag = Some("重伤".to_owned());
+                }
+            }
+        }
     }
 
     /// Opens the diagnostics panel, clears any active UI previews, and syncs tray check state.
@@ -1808,7 +1823,12 @@ impl HexrsApp {
                     if let Some(live) = self.live_game.clone() {
                         self.refresh_live_game_data(&live);
                     } else {
-                        self.populate_hero_hud_state(self.active_champ_select_hero_id, None, &[]);
+                        self.populate_hero_hud_state(
+                            self.active_champ_select_hero_id,
+                            None,
+                            &[],
+                            None,
+                        );
                         self.vision
                             .update_game_context(self.overlay_visible, VisionGameContext::default());
                     }
@@ -2146,12 +2166,17 @@ impl HexrsApp {
     fn maybe_populate_hero_from_roster(&mut self, local_champion_id: Option<i32>) {
         if self.mode == AppMode::InGameOverlay && self.active_hero_id.is_none() {
             if let Some(local_id) = local_champion_id.filter(|&id| id > 0) {
-                let owned_items = self
-                    .live_game
+                let live_snapshot = self.live_game.clone();
+                let owned_items = live_snapshot
                     .as_ref()
                     .map(|l| l.owned_item_ids.clone())
                     .unwrap_or_default();
-                self.populate_hero_hud_state(Some(local_id), None, &owned_items);
+                self.populate_hero_hud_state(
+                    Some(local_id),
+                    None,
+                    &owned_items,
+                    live_snapshot.as_ref(),
+                );
             }
         }
     }
@@ -2180,7 +2205,7 @@ impl HexrsApp {
 
         let fallback_name = (!live.active_champion_name.is_empty())
             .then_some(live.active_champion_name.as_str());
-        self.populate_hero_hud_state(hero_id, fallback_name, &live.owned_item_ids);
+        self.populate_hero_hud_state(hero_id, fallback_name, &live.owned_item_ids, Some(live));
     }
 
     fn populate_hero_hud_state(
@@ -2188,6 +2213,7 @@ impl HexrsApp {
         hero_id: Option<i32>,
         fallback_name: Option<&str>,
         owned_item_ids: &[i32],
+        live: Option<&LiveGameState>,
     ) {
         let stats = hero_id.and_then(|id| self.meta.as_ref()?.get_hero_stats(id));
 
@@ -2200,7 +2226,12 @@ impl HexrsApp {
             .map(|s| s.name_zh)
             .or_else(|| fallback_name.map(str::to_owned));
         self.dynamic_build = self.meta.as_ref().map(|meta| {
-            meta.get_dynamic_build_or_fallback(hero_id, &self.owned_augment_ids, owned_item_ids)
+            meta.get_situational_dynamic_build_or_fallback(
+                hero_id,
+                &self.owned_augment_ids,
+                owned_item_ids,
+                live,
+            )
         });
 
         let sig = (
@@ -3714,6 +3745,7 @@ mod tests {
                 raw_champion_name: "game_character_displayname_Yasuo".to_owned(),
                 display_name: "PlayerOne".to_owned(),
                 position: String::new(),
+                ..Default::default()
             },
             LivePlayerEntry {
                 team: LoadingTeamSide::Blue,
@@ -3721,6 +3753,7 @@ mod tests {
                 raw_champion_name: "game_character_displayname_Ahri".to_owned(),
                 display_name: "AnonStreamer1".to_owned(),
                 position: String::new(),
+                ..Default::default()
             },
             LivePlayerEntry {
                 team: LoadingTeamSide::Blue,
@@ -3728,6 +3761,7 @@ mod tests {
                 raw_champion_name: "game_character_displayname_LeeSin".to_owned(),
                 display_name: "PlayerThree".to_owned(),
                 position: String::new(),
+                ..Default::default()
             },
             LivePlayerEntry {
                 team: LoadingTeamSide::Blue,
@@ -3735,6 +3769,7 @@ mod tests {
                 raw_champion_name: "game_character_displayname_Xerath".to_owned(),
                 display_name: "AnonStreamer2".to_owned(),
                 position: String::new(),
+                ..Default::default()
             },
             LivePlayerEntry {
                 team: LoadingTeamSide::Blue,
@@ -3742,6 +3777,7 @@ mod tests {
                 raw_champion_name: "game_character_displayname_Jinx".to_owned(),
                 display_name: "PlayerFive".to_owned(),
                 position: String::new(),
+                ..Default::default()
             },
         ];
 
@@ -3869,6 +3905,7 @@ mod tests {
                 raw_champion_name: "Yasuo".to_owned(),
                 display_name: "Alpha".to_owned(),
                 position: String::new(),
+                ..Default::default()
             },
             LivePlayerEntry {
                 team: LoadingTeamSide::Red,
@@ -3876,6 +3913,7 @@ mod tests {
                 raw_champion_name: "Ahri".to_owned(),
                 display_name: "Beta".to_owned(),
                 position: String::new(),
+                ..Default::default()
             },
             LivePlayerEntry {
                 team: LoadingTeamSide::Red,
@@ -3883,6 +3921,7 @@ mod tests {
                 raw_champion_name: "LeeSin".to_owned(),
                 display_name: "Gamma".to_owned(),
                 position: String::new(),
+                ..Default::default()
             },
         ];
         let snap_players = vec![

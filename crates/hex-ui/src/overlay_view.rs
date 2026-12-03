@@ -34,11 +34,18 @@ pub fn render_in_game_overlay(app: &HexrsApp, cx: &mut Context<HexrsApp>) -> Div
         .unwrap_or("对局识别中...")
         .to_owned();
 
+    let situation_summary = app
+        .dynamic_build
+        .as_ref()
+        .and_then(|plan| plan.situation_summary.clone())
+        .filter(|s| !s.is_empty());
     let playstyle_tag = app
         .dynamic_build
         .as_ref()
         .map(|plan| plan.playstyle_tag.clone())
         .filter(|tag| !tag.is_empty());
+    let is_situational_badge = situation_summary.is_some();
+    let header_badge = situation_summary.or(playstyle_tag);
 
     if app.in_game_hud_collapsed {
         return components::hud_container(
@@ -60,7 +67,8 @@ pub fn render_in_game_overlay(app: &HexrsApp, cx: &mut Context<HexrsApp>) -> Div
         .child(render_hero_identity(
             app.active_hero_icon.clone(),
             hero_name,
-            playstyle_tag,
+            header_badge,
+            is_situational_badge,
             true,
         ))
         .child(render_hud_collapse_button(true, cx));
@@ -83,7 +91,8 @@ pub fn render_in_game_overlay(app: &HexrsApp, cx: &mut Context<HexrsApp>) -> Div
     .child(render_hero_header(
         app.active_hero_icon.clone(),
         hero_name,
-        playstyle_tag,
+        header_badge,
+        is_situational_badge,
         cx,
     ))
     .child(render_item_grid(app, app.dynamic_build.as_ref()))
@@ -374,7 +383,8 @@ fn render_hud_collapse_button(
 fn render_hero_identity(
     hero_icon: Option<PathBuf>,
     hero_name: String,
-    playstyle_tag: Option<String>,
+    header_badge: Option<String>,
+    is_situational_badge: bool,
     collapsed: bool,
 ) -> Div {
     let portrait_size = if collapsed { 28.0 } else { 36.0 };
@@ -409,8 +419,13 @@ fn render_hero_identity(
             .child("HEX"),
     };
 
-    let max_tag_chars = if collapsed { 5 } else { 7 };
-    let tag_badge = playstyle_tag.map(|tag| truncate_label(&tag, max_tag_chars));
+    let max_tag_chars = if collapsed { 5 } else { 8 };
+    let tag_badge = header_badge.map(|tag| truncate_label(&tag, max_tag_chars));
+    let (badge_bg, badge_border, badge_text) = if is_situational_badge {
+        (theme::gold_dim(), theme::border_gold(), theme::gold())
+    } else {
+        (theme::cyan_dim(), theme::border_cyan(), theme::cyan())
+    };
 
     div()
         .flex_1()
@@ -436,12 +451,12 @@ fn render_hero_identity(
                     .px(px(5.0))
                     .py(px(2.0))
                     .rounded(px(2.0))
-                    .bg(theme::cyan_dim())
+                    .bg(badge_bg)
                     .border_1()
-                    .border_color(theme::border_cyan())
+                    .border_color(badge_border)
                     .text_size(px(10.0))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::cyan())
+                    .text_color(badge_text)
                     .child(tag),
             )
         })
@@ -450,7 +465,8 @@ fn render_hero_identity(
 fn render_hero_header(
     hero_icon: Option<PathBuf>,
     hero_name: String,
-    playstyle_tag: Option<String>,
+    header_badge: Option<String>,
+    is_situational_badge: bool,
     cx: &mut Context<HexrsApp>,
 ) -> Div {
     div()
@@ -461,7 +477,13 @@ fn render_hero_header(
         .items_center()
         .justify_between()
         .gap(px(6.0))
-        .child(render_hero_identity(hero_icon, hero_name, playstyle_tag, false))
+        .child(render_hero_identity(
+            hero_icon,
+            hero_name,
+            header_badge,
+            is_situational_badge,
+            false,
+        ))
         .child(render_hud_collapse_button(false, cx))
 }
 
@@ -522,11 +544,18 @@ fn render_item_grid(app: &HexrsApp, build: Option<&DynamicBuildPlan>) -> Div {
 }
 
 fn render_item_slot(item: &BuildItemInfo, icon_path: Option<PathBuf>) -> Div {
+    let situational_tag = item.situational_tag.as_deref().filter(|s| !s.is_empty());
     let (bg, border, name_color) = if item.already_owned {
         (
             theme::owned_item_bg(),
             theme::owned_item_border(),
             theme::cyan(),
+        )
+    } else if situational_tag.is_some() {
+        (
+            theme::card_bg(),
+            theme::border_gold(),
+            theme::text_primary(),
         )
     } else {
         (
@@ -568,6 +597,7 @@ fn render_item_slot(item: &BuildItemInfo, icon_path: Option<PathBuf>) -> Div {
     };
 
     div()
+        .relative()
         .w(px(96.0))
         .h(px(66.0))
         .p(px(4.0))
@@ -592,6 +622,29 @@ fn render_item_slot(item: &BuildItemInfo, icon_path: Option<PathBuf>) -> Div {
                 .text_color(name_color)
                 .child(truncate_label(&item.name_zh, 6)),
         )
+        .when_some(situational_tag, |slot, tag| {
+            let (tag_bg, tag_border, tag_text) = if item.already_owned {
+                (theme::cyan_dim(), theme::border_cyan(), theme::cyan())
+            } else {
+                (theme::gold_dim(), theme::border_gold(), theme::gold())
+            };
+            slot.child(
+                div()
+                    .absolute()
+                    .top(px(2.0))
+                    .right(px(2.0))
+                    .px(px(3.0))
+                    .py(px(0.5))
+                    .rounded(px(2.0))
+                    .bg(tag_bg)
+                    .border_1()
+                    .border_color(tag_border)
+                    .text_size(px(8.5))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(tag_text)
+                    .child(tag.to_owned()),
+            )
+        })
 }
 
 fn truncate_label(text: &str, max_chars: usize) -> String {
