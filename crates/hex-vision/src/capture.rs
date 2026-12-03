@@ -529,6 +529,14 @@ impl Drop for VisionController {
     }
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn is_border_config_unsupported_error(err_msg: &str) -> bool {
+    let lower = err_msg.to_ascii_lowercase();
+    lower.contains("capture border")
+        || lower.contains("borderconfigunsupported")
+        || (lower.contains("border") && lower.contains("not supported"))
+}
+
 #[cfg(target_os = "windows")]
 mod win_capture {
     use std::sync::atomic::Ordering;
@@ -546,7 +554,7 @@ mod win_capture {
     };
     use windows_capture::window::Window as CaptureWindow;
 
-    use super::VisionShared;
+    use super::{is_border_config_unsupported_error, VisionShared};
     use crate::ocr::{
         align_loading_row_from_ocr, align_tab_column_from_ocr, LoadingAlignmentTargets,
         TabAlignmentTargets, WinOcrRecognizer,
@@ -1352,6 +1360,7 @@ mod win_capture {
 
     pub fn run_supervisor(shared: Arc<VisionShared>) {
         let mut active_control: Option<CaptureControl<HexCaptureHandler, BoxError>> = None;
+        let mut use_without_border = true;
         let mut window_missing_since: Option<Instant> = None;
         let mut last_window_missing_warn: Option<Instant> = None;
 
@@ -1387,10 +1396,20 @@ mod win_capture {
                 if let Some(window) = find_league_game_window() {
                     window_missing_since = None;
                     last_window_missing_warn = None;
+                    let border_setting = if use_without_border {
+                        DrawBorderSettings::WithoutBorder
+                    } else {
+                        DrawBorderSettings::Default
+                    };
+                    let border_mode = if use_without_border {
+                        "without_border"
+                    } else {
+                        "default"
+                    };
                     let settings = Settings::new(
                         window,
                         CursorCaptureSettings::Default,
-                        DrawBorderSettings::WithoutBorder,
+                        border_setting,
                         SecondaryWindowSettings::Default,
                         MinimumUpdateIntervalSettings::Default,
                         DirtyRegionSettings::Default,
@@ -1399,11 +1418,20 @@ mod win_capture {
                     );
                     match HexCaptureHandler::start_free_threaded(settings) {
                         Ok(control) => {
-                            info!("started WGC capture on League of Legends game window");
+                            info!(border_mode, "started WGC capture on League of Legends game window");
                             active_control = Some(control);
                         }
                         Err(err) => {
-                            warn!(error = %err, "failed to start WGC capture; retrying");
+                            let err_msg = err.to_string();
+                            if use_without_border && is_border_config_unsupported_error(&err_msg) {
+                                warn!(
+                                    error = %err_msg,
+                                    "WGC DrawBorderSettings::WithoutBorder unsupported on this Windows version (e.g. Windows 10); falling back to DrawBorderSettings::Default"
+                                );
+                                use_without_border = false;
+                                continue;
+                            }
+                            warn!(error = %err_msg, border_mode, "failed to start WGC capture; retrying");
                         }
                     }
                 } else {
@@ -1630,5 +1658,15 @@ mod tests {
         assert_eq!(controller.shared.tab_targets_gen.load(Ordering::Acquire), 3);
 
         controller.shutdown();
+    }
+
+    #[test]
+    fn border_config_unsupported_error_detection_matches_win10_wgc_message() {
+        assert!(is_border_config_unsupported_error(
+            "Graphics capture error: Toggling the capture border is not supported by the Graphics Capture API on this platform."
+        ));
+        assert!(is_border_config_unsupported_error("BorderConfigUnsupported"));
+        assert!(!is_border_config_unsupported_error("window not found"));
+        assert!(!is_border_config_unsupported_error("access denied"));
     }
 }

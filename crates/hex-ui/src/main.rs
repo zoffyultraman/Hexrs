@@ -392,15 +392,18 @@ fn main() {
             }
 
             if let Some(cmd) = main_cmd {
+                let needs_refresh =
+                    !matches!(cmd.action, win32::Win32WindowAction::RaiseTopmost);
                 if let Err(err) = win32::apply_window_command(&cmd) {
                     warn!(error = %err, ?cmd.action, "failed to apply deferred Win32 window command");
                 }
-                if window_handle
-                    .update(cx, |_app, window, cx| {
-                        window.refresh();
-                        cx.notify();
-                    })
-                    .is_err()
+                if needs_refresh
+                    && window_handle
+                        .update(cx, |_app, window, cx| {
+                            window.refresh();
+                            cx.notify();
+                        })
+                        .is_err()
                 {
                     break;
                 }
@@ -443,38 +446,50 @@ fn main() {
             }
 
             if let Some(cmd) = loading_cmd {
+                let needs_refresh =
+                    !matches!(cmd.action, win32::Win32WindowAction::RaiseTopmost);
                 if let Err(err) = win32::apply_window_command(&cmd) {
                     warn!(error = %err, ?cmd.action, "failed to apply deferred loading screen overlay command");
                 }
-                if let Some(ref loading_handle) = loading_window_handle {
-                    let _ = loading_handle.update(cx, |_overlay, window, cx| {
-                        window.refresh();
-                        cx.notify();
-                    });
+                if needs_refresh {
+                    if let Some(ref loading_handle) = loading_window_handle {
+                        let _ = loading_handle.update(cx, |_overlay, window, cx| {
+                            window.refresh();
+                            cx.notify();
+                        });
+                    }
                 }
             }
 
             if let Some(cmd) = tab_left_cmd {
+                let needs_refresh =
+                    !matches!(cmd.action, win32::Win32WindowAction::RaiseTopmost);
                 if let Err(err) = win32::apply_window_command(&cmd) {
                     warn!(error = %err, ?cmd.action, "failed to apply deferred left Tab scoreboard command");
                 }
-                if let Some(ref tab_left_handle) = tab_left_window_handle {
-                    let _ = tab_left_handle.update(cx, |_overlay, window, cx| {
-                        window.refresh();
-                        cx.notify();
-                    });
+                if needs_refresh {
+                    if let Some(ref tab_left_handle) = tab_left_window_handle {
+                        let _ = tab_left_handle.update(cx, |_overlay, window, cx| {
+                            window.refresh();
+                            cx.notify();
+                        });
+                    }
                 }
             }
 
             if let Some(cmd) = tab_right_cmd {
+                let needs_refresh =
+                    !matches!(cmd.action, win32::Win32WindowAction::RaiseTopmost);
                 if let Err(err) = win32::apply_window_command(&cmd) {
                     warn!(error = %err, ?cmd.action, "failed to apply deferred right Tab scoreboard command");
                 }
-                if let Some(ref tab_right_handle) = tab_right_window_handle {
-                    let _ = tab_right_handle.update(cx, |_overlay, window, cx| {
-                        window.refresh();
-                        cx.notify();
-                    });
+                if needs_refresh {
+                    if let Some(ref tab_right_handle) = tab_right_window_handle {
+                        let _ = tab_right_handle.update(cx, |_overlay, window, cx| {
+                            window.refresh();
+                            cx.notify();
+                        });
+                    }
                 }
             }
         })

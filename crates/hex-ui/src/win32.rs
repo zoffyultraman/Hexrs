@@ -65,6 +65,7 @@ pub enum TabScoreboardSide {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Win32WindowAction {
     Hide,
+    RaiseTopmost,
     Diagnostics,
     LobbyDock(Option<WindowRectInfo>),
     BenchBadgeStrip {
@@ -392,15 +393,15 @@ mod imp {
     };
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, FindWindowW, GetClassNameW, GetForegroundWindow, GetSystemMetrics,
+        EnumWindows, FindWindowW, GetClassNameW, GetForegroundWindow, GetSystemMetrics, GetWindow,
         GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
         IsWindowVisible, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-        SystemParametersInfoW, GWL_EXSTYLE, HWND_TOPMOST, LWA_ALPHA, SM_CXVIRTUALSCREEN,
-        SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPI_GETWORKAREA, SWP_FRAMECHANGED,
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL,
-        SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINDOW_EX_STYLE, WS_EX_APPWINDOW, WS_EX_LAYERED,
-        WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-        WS_EX_TRANSPARENT,
+        SystemParametersInfoW, GWL_EXSTYLE, GW_HWNDPREV, HWND_TOPMOST, LWA_ALPHA,
+        SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+        SPI_GETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE,
+        SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINDOW_EX_STYLE,
+        WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
     };
 
     use super::{
@@ -536,6 +537,30 @@ mod imp {
             }
             read_window_class(fg) == "RiotWindowClass"
         }
+    }
+
+    /// Returns `true` when `target_hwnd_raw` sits strictly above `overlay_hwnd_raw` in Win32 Z-order
+    /// (e.g. Borderless `League of Legends.exe` re-raising itself as `WS_EX_TOPMOST` on Windows 10).
+    pub fn is_window_behind(overlay_hwnd_raw: isize, target_hwnd_raw: isize) -> bool {
+        if overlay_hwnd_raw == 0 || target_hwnd_raw == 0 || overlay_hwnd_raw == target_hwnd_raw {
+            return false;
+        }
+        // SAFETY: `GetWindow(..., GW_HWNDPREV)` is a read-only Z-order walk bounded by a fixed cap.
+        unsafe {
+            let mut cur = HWND(overlay_hwnd_raw as *mut core::ffi::c_void);
+            for _ in 0..256 {
+                match GetWindow(cur, GW_HWNDPREV) {
+                    Ok(prev) if !prev.0.is_null() => {
+                        if prev.0 as isize == target_hwnd_raw {
+                            return true;
+                        }
+                        cur = prev;
+                    }
+                    _ => break,
+                }
+            }
+        }
+        false
     }
 
     unsafe fn read_window_title(hwnd: HWND) -> String {
@@ -877,6 +902,7 @@ mod imp {
         let hwnd = HWND(cmd.hwnd_raw as *mut core::ffi::c_void);
         match &cmd.action {
             Win32WindowAction::Hide => hide_window_hwnd(hwnd),
+            Win32WindowAction::RaiseTopmost => raise_window_topmost_hwnd(hwnd),
             Win32WindowAction::Diagnostics => set_diagnostics_window_mode_hwnd(hwnd),
             Win32WindowAction::LobbyDock(target_rect) => {
                 set_lobby_dock_mode_hwnd(hwnd, *target_rect)
@@ -1432,6 +1458,24 @@ mod imp {
         Ok(())
     }
 
+    /// Re-asserts `HWND_TOPMOST` Z-order without moving, resizing, redrawing, or stealing focus.
+    fn raise_window_topmost_hwnd(hwnd: HWND) -> Result<()> {
+        // SAFETY: `hwnd` belongs to an active Hexrs overlay window on the UI thread.
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+            .context("SetWindowPos(raise topmost) failed")?;
+        }
+        Ok(())
+    }
+
     /// Shows the overlay window without stealing keyboard focus.
     #[allow(dead_code)]
     pub fn show_window_no_activate(window: &Window) -> Result<()> {
@@ -1645,6 +1689,11 @@ mod imp {
         false
     }
 
+    /// Non-Windows stub for `is_window_behind`.
+    pub fn is_window_behind(_overlay_hwnd_raw: isize, _target_hwnd_raw: isize) -> bool {
+        false
+    }
+
     /// Non-Windows stub for `is_tab_scoreboard_hotkey_pressed`.
     pub fn is_tab_scoreboard_hotkey_pressed() -> bool {
         false
@@ -1723,8 +1772,9 @@ pub use imp::{
     apply_window_command, copy_text_to_clipboard, default_preview_game_rect,
     default_preview_lobby_rect, find_league_game_window, find_league_lobby_window,
     is_game_window_foreground, is_lobby_window_foreground, is_tab_scoreboard_hotkey_pressed,
-    open_data_directory, open_log_file, open_url, open_windows_language_settings,
-    relaunch_as_administrator, window_hwnd_raw, window_scale_for_hwnd,
+    is_window_behind, open_data_directory, open_log_file, open_url,
+    open_windows_language_settings, relaunch_as_administrator, window_hwnd_raw,
+    window_scale_for_hwnd,
 };
 
 #[cfg(test)]

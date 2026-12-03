@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use gpui::{div, prelude::*, px, Context, Div, FontWeight, Render, Rgba, Window};
@@ -50,6 +51,7 @@ pub const APP_GIT_SHA: &str = env!("HEXRS_GIT_SHA");
 const BENCH_HIGHLIGHT_LIMIT: usize = 12;
 const TEAM_RECOMMENDATION_LIMIT: usize = 5;
 const PREVIEW_YASUO_HERO_ID: i32 = 157;
+const TOPMOST_REASSERT_COOLDOWN: Duration = Duration::from_millis(250);
 
 /// UI-facing client application release check status.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,6 +159,11 @@ pub struct HexrsApp {
     )>,
     last_diagnostics_sync: bool,
     last_dormant_hidden: bool,
+    last_topmost_reassert_main: Option<Instant>,
+    last_topmost_reassert_loading: Option<Instant>,
+    last_topmost_reassert_tab_left: Option<Instant>,
+    last_topmost_reassert_tab_right: Option<Instant>,
+    topmost_reassert_logged: bool,
     auto_elevation_prompted: bool,
     last_auto_expanded_hero_id: Option<i32>,
     last_logged_hud_signature: Option<(Option<i32>, usize, bool)>,
@@ -310,6 +317,11 @@ impl HexrsApp {
             last_overlay_sync: None,
             last_diagnostics_sync: false,
             last_dormant_hidden: false,
+            last_topmost_reassert_main: None,
+            last_topmost_reassert_loading: None,
+            last_topmost_reassert_tab_left: None,
+            last_topmost_reassert_tab_right: None,
+            topmost_reassert_logged: false,
             auto_elevation_prompted: false,
             last_auto_expanded_hero_id: None,
             last_logged_hud_signature: None,
@@ -1361,7 +1373,13 @@ impl HexrsApp {
                 },
             })
         } else {
-            None
+            maybe_reassert_topmost_cmd(
+                loading_hwnd_raw,
+                rect.hwnd_raw,
+                &mut self.last_topmost_reassert_loading,
+                &mut self.topmost_reassert_logged,
+                "loading_overlay",
+            )
         };
 
         (state, cmd)
@@ -1610,6 +1628,14 @@ impl HexrsApp {
                     visible: left_state.visible,
                 },
             })
+        } else if left_state.visible {
+            maybe_reassert_topmost_cmd(
+                left_hwnd_raw,
+                rect.hwnd_raw,
+                &mut self.last_topmost_reassert_tab_left,
+                &mut self.topmost_reassert_logged,
+                "tab_left",
+            )
         } else {
             None
         };
@@ -1630,6 +1656,14 @@ impl HexrsApp {
                     visible: right_state.visible,
                 },
             })
+        } else if right_state.visible {
+            maybe_reassert_topmost_cmd(
+                right_hwnd_raw,
+                rect.hwnd_raw,
+                &mut self.last_topmost_reassert_tab_right,
+                &mut self.topmost_reassert_logged,
+                "tab_right",
+            )
         } else {
             None
         };
@@ -2523,6 +2557,21 @@ impl HexrsApp {
                     };
                     return Some(Win32WindowCommand { hwnd_raw, action });
                 }
+                if visible {
+                    if let Some(rect) = target_rect {
+                        return maybe_reassert_topmost_cmd(
+                            hwnd_raw,
+                            rect.hwnd_raw,
+                            &mut self.last_topmost_reassert_main,
+                            &mut self.topmost_reassert_logged,
+                            if augment_slot_count > 0 {
+                                "augment_bar"
+                            } else {
+                                "corner_hud"
+                            },
+                        );
+                    }
+                }
                 None
             }
             AppMode::Dormant => {
@@ -2537,6 +2586,38 @@ impl HexrsApp {
             }
         }
     }
+}
+
+fn maybe_reassert_topmost_cmd(
+    overlay_hwnd_raw: isize,
+    game_hwnd_raw: isize,
+    last_reassert: &mut Option<Instant>,
+    logged_once: &mut bool,
+    surface: &'static str,
+) -> Option<Win32WindowCommand> {
+    if overlay_hwnd_raw == 0 || game_hwnd_raw == 0 {
+        return None;
+    }
+    if last_reassert.is_some_and(|t| t.elapsed() < TOPMOST_REASSERT_COOLDOWN) {
+        return None;
+    }
+    if !win32::is_window_behind(overlay_hwnd_raw, game_hwnd_raw) {
+        return None;
+    }
+    *last_reassert = Some(Instant::now());
+    if !*logged_once {
+        *logged_once = true;
+        info!(
+            surface,
+            "in-game overlay fell behind League window in Z-order; re-asserting HWND_TOPMOST"
+        );
+    } else {
+        debug!(surface, "re-asserting HWND_TOPMOST above League window");
+    }
+    Some(Win32WindowCommand {
+        hwnd_raw: overlay_hwnd_raw,
+        action: Win32WindowAction::RaiseTopmost,
+    })
 }
 
 fn quantize_offer_layout(layout: Option<&AugmentOfferLayout>) -> Option<(usize, i32, i32, i32)> {
