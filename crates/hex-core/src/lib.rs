@@ -12,10 +12,10 @@ pub use lcu::{GameflowSessionSnapshot, LcuClient, LcuWsEvent};
 pub use live::LiveClient;
 pub use models::{
     AppEvent, AppMode, AspectRoiPreset, AugmentOfferLayout, ChampSelectState,
-    EndOfGameParticipant, EndOfGameStats, HeroTier, LiveGameState, LivePlayerEntry,
-    LoadingPlayerSlot, LoadingScreenSnapshot, LoadingTeamSide, PremadeGroupSummary, RatingTierRule,
-    RatingTitlesConfig, RoiManifest, RoiRect, SummonerRatingStatus, SummonerRatingSummary,
-    TeamRatingsSnapshot, TeamSlot,
+    EndOfGameParticipant, EndOfGameStats, HeroTier, LiveDeathThreat, LiveGameState,
+    LivePlayerEntry, LoadingPlayerSlot, LoadingScreenSnapshot, LoadingTeamSide,
+    PremadeGroupSummary, RatingTierRule, RatingTitlesConfig, RoiManifest, RoiRect,
+    SummonerRatingStatus, SummonerRatingSummary, TeamRatingsSnapshot, TeamSlot,
 };
 pub use player_rating::{
     analyze_team_ratings, is_valid_kiwi_match, score_single_match_performance, MatchFetchResult,

@@ -1,12 +1,13 @@
 //! Client for the local League Live Client Data API (`https://127.0.0.1:2999/liveclientdata/allgamedata`).
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use reqwest::StatusCode;
 use serde::Deserialize;
 
-use crate::models::{LiveGameState, LivePlayerEntry, LoadingTeamSide};
+use crate::models::{LiveDeathThreat, LiveGameState, LivePlayerEntry, LoadingTeamSide};
 
 const LIVE_ALL_GAME_DATA_URL: &str = "https://127.0.0.1:2999/liveclientdata/allgamedata";
 
@@ -92,21 +93,31 @@ fn sort_team_live_players(mut entries: Vec<(Option<u8>, LivePlayerEntry)>) -> Ve
     entries.into_iter().map(|(_, entry)| entry).collect()
 }
 
+fn parse_live_team(team: &str) -> LoadingTeamSide {
+    if team.trim().eq_ignore_ascii_case("CHAOS") {
+        LoadingTeamSide::Red
+    } else {
+        LoadingTeamSide::Blue
+    }
+}
+
 fn into_live_game_state(raw: RawAllGameData) -> LiveGameState {
     // Match activePlayer transiently against allPlayers, then discard summoner/riotId PII.
     // Only fall back to the sole player in 1-player modes (Practice Tool); never grab player 0 in multiplayer.
-    let matched_player = raw
+    let matched_idx = raw
         .all_players
         .iter()
-        .find(|player| player_matches_active(player, &raw.active_player))
+        .position(|player| player_matches_active(player, &raw.active_player))
         .or_else(|| {
             if raw.all_players.len() == 1 {
-                raw.all_players.first()
+                Some(0)
             } else {
                 None
             }
         });
+    let matched_player = matched_idx.and_then(|idx| raw.all_players.get(idx));
 
+    let active_team = matched_player.map(|p| parse_live_team(&p.team));
     let active_champion_name = matched_player
         .map(|p| p.champion_name.clone())
         .unwrap_or_default();
@@ -134,19 +145,27 @@ fn into_live_game_state(raw: RawAllGameData) -> LiveGameState {
 
     let mut blue_entries = Vec::new();
     let mut red_entries = Vec::new();
-    for p in &raw.all_players {
-        let team = if p.team.trim().eq_ignore_ascii_case("CHAOS") {
-            LoadingTeamSide::Red
-        } else {
-            LoadingTeamSide::Blue
-        };
+    for (idx, p) in raw.all_players.iter().enumerate() {
+        let team = parse_live_team(&p.team);
         let role_rank = parse_live_position_rank(&p.position);
+        let item_ids = p
+            .items
+            .iter()
+            .map(|item| item.item_id)
+            .filter(|&id| id > 0)
+            .collect();
         let entry = LivePlayerEntry {
             team,
             champion_name: p.champion_name.clone(),
             raw_champion_name: p.raw_champion_name.clone(),
             display_name: extract_live_player_display_name(p),
             position: p.position.trim().to_owned(),
+            level: p.level,
+            kills: p.scores.kills,
+            deaths: p.scores.deaths,
+            assists: p.scores.assists,
+            item_ids,
+            is_active_player: Some(idx) == matched_idx,
         };
         match team {
             LoadingTeamSide::Blue => blue_entries.push((role_rank, entry)),
@@ -155,6 +174,73 @@ fn into_live_game_state(raw: RawAllGameData) -> LiveGameState {
     }
     let mut players = sort_team_live_players(blue_entries);
     players.extend(sort_team_live_players(red_entries));
+
+    let death_threats = if let Some(me) = matched_player {
+        let my_team = parse_live_team(&me.team);
+        let enemies: Vec<&RawLivePlayer> = raw
+            .all_players
+            .iter()
+            .filter(|p| parse_live_team(&p.team) != my_team)
+            .collect();
+        let mut threat_map: HashMap<String, LiveDeathThreat> = HashMap::new();
+
+        for ev in &raw.events.events {
+            if ev.event_name != "ChampionKill" || !event_name_matches_player(&ev.victim_name, me) {
+                continue;
+            }
+            if let Some(killer) = enemies
+                .iter()
+                .copied()
+                .find(|enemy| event_name_matches_player(&ev.killer_name, enemy))
+            {
+                let key = threat_key_for_player(killer);
+                if !key.is_empty() {
+                    let entry = threat_map.entry(key).or_insert_with(|| LiveDeathThreat {
+                        champion_name: killer.champion_name.clone(),
+                        raw_champion_name: killer.raw_champion_name.clone(),
+                        killer_count: 0,
+                        assist_count: 0,
+                    });
+                    entry.killer_count = entry.killer_count.saturating_add(1);
+                }
+            }
+            let mut seen_assister_indices: Vec<usize> = Vec::new();
+            for assister_name in &ev.assisters {
+                if let Some((e_idx, enemy)) = enemies
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .find(|(_, enemy)| event_name_matches_player(assister_name, enemy))
+                {
+                    if seen_assister_indices.contains(&e_idx) {
+                        continue;
+                    }
+                    seen_assister_indices.push(e_idx);
+                    let key = threat_key_for_player(enemy);
+                    if !key.is_empty() {
+                        let entry = threat_map.entry(key).or_insert_with(|| LiveDeathThreat {
+                            champion_name: enemy.champion_name.clone(),
+                            raw_champion_name: enemy.raw_champion_name.clone(),
+                            killer_count: 0,
+                            assist_count: 0,
+                        });
+                        entry.assist_count = entry.assist_count.saturating_add(1);
+                    }
+                }
+            }
+        }
+
+        let mut list: Vec<LiveDeathThreat> = threat_map.into_values().collect();
+        list.sort_by(|a, b| {
+            b.killer_count
+                .cmp(&a.killer_count)
+                .then_with(|| b.assist_count.cmp(&a.assist_count))
+                .then_with(|| b.champion_name.cmp(&a.champion_name))
+        });
+        list
+    } else {
+        Vec::new()
+    };
 
     LiveGameState {
         game_mode: raw.game_data.game_mode,
@@ -169,7 +255,53 @@ fn into_live_game_state(raw: RawAllGameData) -> LiveGameState {
         respawn_timer,
         game_started_event,
         players,
+        active_team,
+        death_threats,
     }
+}
+
+fn threat_key_for_player(player: &RawLivePlayer) -> String {
+    let raw = normalize_identity(&player.raw_champion_name);
+    if !raw.is_empty() {
+        raw
+    } else {
+        normalize_identity(&player.champion_name)
+    }
+}
+
+fn event_name_matches_player(event_player_name: &str, player: &RawLivePlayer) -> bool {
+    let ev_full = normalize_identity(event_player_name);
+    if ev_full.is_empty() {
+        return false;
+    }
+
+    let p_riot = normalize_identity(&player.riot_id);
+    if !p_riot.is_empty() {
+        if ev_full == p_riot {
+            return true;
+        }
+        if ev_full.contains('#') && p_riot.contains('#') {
+            return false;
+        }
+    }
+
+    let p_game = normalize_identity(&player.riot_id_game_name);
+    let p_summ = normalize_identity(&player.summoner_name);
+    let player_full = [p_riot.as_str(), p_game.as_str(), p_summ.as_str()];
+
+    if player_full.iter().any(|&pf| !pf.is_empty() && pf == ev_full) {
+        return true;
+    }
+
+    let ev_base = strip_riot_tag(&ev_full);
+    if ev_base.is_empty() {
+        return false;
+    }
+
+    player_full.iter().any(|&pf| {
+        let pb = strip_riot_tag(pf);
+        !pb.is_empty() && pb == ev_base
+    })
 }
 
 fn normalize_identity(raw: &str) -> String {
@@ -253,6 +385,20 @@ struct RawLiveEvents {
 struct RawLiveEvent {
     #[serde(rename = "EventName", default)]
     event_name: String,
+    #[serde(rename = "KillerName", default)]
+    killer_name: String,
+    #[serde(rename = "VictimName", default)]
+    victim_name: String,
+    #[serde(rename = "Assisters", default)]
+    assisters: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct RawLiveScores {
+    kills: u32,
+    deaths: u32,
+    assists: u32,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -286,6 +432,8 @@ struct RawLivePlayer {
     team: String,
     #[serde(default)]
     position: String,
+    level: u32,
+    scores: RawLiveScores,
     #[serde(rename = "isDead")]
     is_dead: bool,
     #[serde(rename = "respawnTimer")]
@@ -506,6 +654,128 @@ mod tests {
                 (LoadingTeamSide::Blue, "奇异行者"),
                 (LoadingTeamSide::Red, "BattlecastXerat"),
                 (LoadingTeamSide::Red, "输也很厉害了"),
+            ]
+        );
+    }
+
+    #[test]
+    fn extracts_scores_items_active_team_and_aggregates_own_death_threats() {
+        let raw: RawAllGameData = serde_json::from_str(
+            r#"{
+                "activePlayer": {
+                    "level": 11,
+                    "currentGold": 900.0,
+                    "riotId": "MyCarry#CN1",
+                    "riotIdGameName": "MyCarry"
+                },
+                "allPlayers": [
+                    {
+                        "team": "ORDER",
+                        "championName": "卡莎",
+                        "rawChampionName": "game_character_displayname_Kaisa",
+                        "riotId": "MyCarry#CN1",
+                        "riotIdGameName": "MyCarry",
+                        "level": 11,
+                        "scores": {"kills": 5, "deaths": 3, "assists": 7},
+                        "items": [{"itemID": 6672}, {"itemID": 0}, {"itemID": 3006}]
+                    },
+                    {
+                        "team": "ORDER",
+                        "championName": "锤石",
+                        "rawChampionName": "game_character_displayname_Thresh",
+                        "summonerName": "AllySup",
+                        "level": 10,
+                        "scores": {"kills": 1, "deaths": 4, "assists": 12},
+                        "items": [{"itemID": 3190}]
+                    },
+                    {
+                        "team": "CHAOS",
+                        "championName": "辛德拉",
+                        "rawChampionName": "game_character_displayname_Syndra",
+                        "riotId": "EnemyMid#9999",
+                        "riotIdGameName": "EnemyMid",
+                        "level": 12,
+                        "scores": {"kills": 8, "deaths": 1, "assists": 4},
+                        "items": [{"itemID": 6655}, {"itemID": 4645}]
+                    },
+                    {
+                        "team": "CHAOS",
+                        "championName": "阿木木",
+                        "rawChampionName": "game_character_displayname_Amumu",
+                        "summonerName": "EnemyJg",
+                        "level": 11,
+                        "scores": {"kills": 2, "deaths": 3, "assists": 10},
+                        "items": [{"itemID": 3068}]
+                    }
+                ],
+                "events": {
+                    "Events": [
+                        {
+                            "EventName": "ChampionKill",
+                            "KillerName": "EnemyMid",
+                            "VictimName": "mycarry#cn1",
+                            "Assisters": ["EnemyJg#1234", "AllySup"]
+                        },
+                        {
+                            "EventName": "ChampionKill",
+                            "KillerName": "EnemyMid#9999",
+                            "VictimName": "MyCarry",
+                            "Assisters": []
+                        },
+                        {
+                            "EventName": "ChampionKill",
+                            "KillerName": "EnemyJg",
+                            "VictimName": "AllySup",
+                            "Assisters": ["EnemyMid"]
+                        }
+                    ]
+                },
+                "gameData": {"gameMode": "KIWI", "gameTime": 600.0}
+            }"#,
+        )
+        .expect("parse live events and scores payload");
+
+        let state = into_live_game_state(raw);
+        assert_eq!(state.active_team, Some(LoadingTeamSide::Blue));
+
+        let me = state
+            .players
+            .iter()
+            .find(|p| p.is_active_player)
+            .expect("active player flag set");
+        assert_eq!(me.champion_name, "卡莎");
+        assert_eq!(me.level, 11);
+        assert_eq!((me.kills, me.deaths, me.assists), (5, 3, 7));
+        assert_eq!(me.item_ids, vec![6672, 3006]);
+        assert_eq!(
+            state.players.iter().filter(|p| p.is_active_player).count(),
+            1
+        );
+
+        let enemy_mid = state
+            .players
+            .iter()
+            .find(|p| p.raw_champion_name == "game_character_displayname_Syndra")
+            .expect("enemy mid present");
+        assert_eq!((enemy_mid.kills, enemy_mid.deaths, enemy_mid.assists), (8, 1, 4));
+        assert_eq!(enemy_mid.item_ids, vec![6655, 4645]);
+
+        // Only deaths where MyCarry was the victim count; AllySup death and AllySup in Assisters are excluded.
+        assert_eq!(
+            state.death_threats,
+            vec![
+                LiveDeathThreat {
+                    champion_name: "辛德拉".to_owned(),
+                    raw_champion_name: "game_character_displayname_Syndra".to_owned(),
+                    killer_count: 2,
+                    assist_count: 0,
+                },
+                LiveDeathThreat {
+                    champion_name: "阿木木".to_owned(),
+                    raw_champion_name: "game_character_displayname_Amumu".to_owned(),
+                    killer_count: 0,
+                    assist_count: 1,
+                },
             ]
         );
     }

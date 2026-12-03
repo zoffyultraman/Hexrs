@@ -6,6 +6,7 @@ pub mod icons;
 pub mod reporter;
 pub mod schema;
 pub mod seed;
+pub mod situational;
 pub mod updater;
 
 pub use app_update::{
@@ -24,6 +25,10 @@ pub use icons::IconCache;
 pub use reporter::{EogReporter, ReporterConfig};
 pub use schema::{init_schema, SCHEMA_VERSION};
 pub use seed::{lookup_item_name_zh, populate_seed_data};
+pub use situational::{
+    adapt_build_for_situation, analyze_match_threats, MatchThreatProfile, OwnHeroContext,
+    SituationalEnemyInput,
+};
 pub use updater::{
     check_and_apply_update, check_and_apply_update_async, spawn_background_update,
     ManifestPayload, UpdateOutcome, UpdaterConfig, DEFAULT_MANIFEST_URL,

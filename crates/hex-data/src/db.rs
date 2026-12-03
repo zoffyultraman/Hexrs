@@ -19,6 +19,9 @@ use tracing::info;
 
 use crate::schema::init_schema;
 use crate::seed::{lookup_item_name_zh, populate_seed_data};
+use crate::situational::{
+    adapt_build_for_situation, analyze_match_threats, OwnHeroContext, SituationalEnemyInput,
+};
 
 const SYNERGY_LIFT_THRESHOLD: f64 = 1.15;
 const SYNERGY_MIN_SAMPLES: i32 = 30;
@@ -145,14 +148,18 @@ pub struct BuildItemInfo {
     pub id: i32,
     pub name_zh: String,
     pub already_owned: bool,
+    #[serde(default)]
+    pub situational_tag: Option<String>,
 }
 
-/// Recommended build path tailored to playstyle and live item ownership.
+/// Recommended build path tailored to playstyle, live item ownership, and match threats.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DynamicBuildPlan {
     pub playstyle_tag: String,
     pub win_rate: f64,
     pub items: Vec<BuildItemInfo>,
+    #[serde(default)]
+    pub situation_summary: Option<String>,
 }
 
 /// Golden synergy alert badge triggered when `lift_score > 1.15 && sample_size >= 30`.
@@ -850,35 +857,148 @@ impl MetaEngine {
                     id: 3078,
                     name_zh: "三相之力".to_owned(),
                     already_owned: owned_item_ids.contains(&3078),
+                    situational_tag: None,
                 },
                 BuildItemInfo {
                     id: 3053,
                     name_zh: "斯特拉克的挑战护手".to_owned(),
                     already_owned: owned_item_ids.contains(&3053),
+                    situational_tag: None,
                 },
                 BuildItemInfo {
                     id: 6333,
                     name_zh: "死亡之舞".to_owned(),
                     already_owned: owned_item_ids.contains(&6333),
+                    situational_tag: None,
                 },
                 BuildItemInfo {
                     id: 3111,
                     name_zh: "水银之靴".to_owned(),
                     already_owned: owned_item_ids.contains(&3111),
+                    situational_tag: None,
                 },
                 BuildItemInfo {
                     id: 3071,
                     name_zh: "黑色切割者".to_owned(),
                     already_owned: owned_item_ids.contains(&3071),
+                    situational_tag: None,
                 },
                 BuildItemInfo {
                     id: 3065,
                     name_zh: "振奋盔甲".to_owned(),
                     already_owned: owned_item_ids.contains(&3065),
+                    situational_tag: None,
                 },
             ],
+            situation_summary: None,
         }
     }
+
+    /// Returns a situation-adapted dynamic build plan using live enemy composition, items,
+    /// KDA, and local-player death threats, falling back to `get_dynamic_build_or_fallback`
+    /// when live team context is unavailable.
+    pub fn get_situational_dynamic_build_or_fallback(
+        &self,
+        hero_id: Option<i32>,
+        owned_aug_ids: &[i32],
+        owned_item_ids: &[i32],
+        live: Option<&hex_core::LiveGameState>,
+    ) -> DynamicBuildPlan {
+        let base = self.get_dynamic_build_or_fallback(hero_id, owned_aug_ids, owned_item_ids);
+        let Some(live_state) = live else {
+            return base;
+        };
+        let Some(my_team) = live_state.active_team else {
+            return base;
+        };
+
+        let enemies_raw: Vec<&hex_core::LivePlayerEntry> = live_state
+            .players
+            .iter()
+            .filter(|p| p.team != my_team)
+            .collect();
+        if enemies_raw.is_empty() {
+            return base;
+        }
+
+        // Resolve enemy champion IDs before acquiring `self.conn` lock to avoid recursive locking.
+        let resolved_enemy_ids: Vec<Option<i32>> = enemies_raw
+            .iter()
+            .map(|enemy| {
+                self.resolve_champion_id_by_alias(&enemy.raw_champion_name)
+                    .or_else(|| self.resolve_champion_id_by_alias(&enemy.champion_name))
+            })
+            .collect();
+
+        let (own_attr, enemy_attrs): (Option<HeroAttrRow>, Vec<Option<HeroAttrRow>>) =
+            if let Ok(conn) = self.conn.lock() {
+                let own_a = hero_id.and_then(|id| query_hero_attributes(&conn, id));
+                let e_attrs = resolved_enemy_ids
+                    .iter()
+                    .map(|eid| eid.and_then(|id| query_hero_attributes(&conn, id)))
+                    .collect();
+                (own_a, e_attrs)
+            } else {
+                (None, vec![None; resolved_enemy_ids.len()])
+            };
+
+        let enemy_inputs: Vec<SituationalEnemyInput> = enemies_raw
+            .iter()
+            .zip(resolved_enemy_ids.into_iter())
+            .zip(enemy_attrs.into_iter())
+            .map(|((enemy, eid), attr)| {
+                let (killed_me_count, assisted_kill_me_count) =
+                    match_death_threat_counts(enemy, &live_state.death_threats);
+                let (ad_weight, ap_weight, tank_score, cc_score) = attr
+                    .map(|a| (a.ad_weight, a.ap_weight, a.tank_score, a.cc_score))
+                    .unwrap_or((0.5, 0.5, 0.25, 0.25));
+                SituationalEnemyInput {
+                    hero_id: eid,
+                    ad_weight,
+                    ap_weight,
+                    tank_score,
+                    cc_score,
+                    level: enemy.level,
+                    kills: enemy.kills,
+                    deaths: enemy.deaths,
+                    assists: enemy.assists,
+                    item_ids: enemy.item_ids.clone(),
+                    killed_me_count,
+                    assisted_kill_me_count,
+                }
+            })
+            .collect();
+
+        let own_ctx = OwnHeroContext {
+            hero_id,
+            ad_weight: own_attr.map(|a| a.ad_weight).unwrap_or(0.5),
+            ap_weight: own_attr.map(|a| a.ap_weight).unwrap_or(0.5),
+            tank_score: own_attr.map(|a| a.tank_score).unwrap_or(0.25),
+            cc_score: own_attr.map(|a| a.cc_score).unwrap_or(0.25),
+            playstyle_tag: base.playstyle_tag.clone(),
+        };
+
+        let profile = analyze_match_threats(&enemy_inputs);
+        adapt_build_for_situation(base, &own_ctx, owned_item_ids, &profile)
+    }
+}
+
+fn match_death_threat_counts(
+    enemy: &hex_core::LivePlayerEntry,
+    threats: &[hex_core::LiveDeathThreat],
+) -> (u32, u32) {
+    let enemy_raw = enemy.raw_champion_name.trim();
+    let enemy_name = enemy.champion_name.trim();
+    for threat in threats {
+        let t_raw = threat.raw_champion_name.trim();
+        let t_name = threat.champion_name.trim();
+        if (!enemy_raw.is_empty() && !t_raw.is_empty() && enemy_raw.eq_ignore_ascii_case(t_raw))
+            || (!enemy_name.is_empty() && !t_name.is_empty() && enemy_name == t_name)
+        {
+            return (threat.killer_count, threat.assist_count);
+        }
+    }
+    (0, 0)
 }
 
 #[cfg(has_bundled_meta_db)]
@@ -1196,6 +1316,7 @@ fn query_hero_builds(
             playstyle_tag,
             win_rate,
             items: parse_core_items(&items_json, owned_item_ids),
+            situation_summary: None,
         })
         .filter(|plan| !plan.items.is_empty())
         .collect()
@@ -1224,6 +1345,7 @@ fn parse_core_items(raw_json: &str, owned_item_ids: &[i32]) -> Vec<BuildItemInfo
                 id,
                 name_zh: lookup_item_name_zh(id).to_owned(),
                 already_owned: owned_item_ids.contains(&id),
+                situational_tag: None,
             },
             RawCoreItemEntry::Obj { id, name_zh } => BuildItemInfo {
                 id,
@@ -1233,6 +1355,7 @@ fn parse_core_items(raw_json: &str, owned_item_ids: &[i32]) -> Vec<BuildItemInfo
                     name_zh
                 },
                 already_owned: owned_item_ids.contains(&id),
+                situational_tag: None,
             },
         })
         .collect()

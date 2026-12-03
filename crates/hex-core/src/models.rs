@@ -119,6 +119,28 @@ pub struct LivePlayerEntry {
     pub display_name: String,
     #[serde(default)]
     pub position: String,
+    #[serde(default)]
+    pub level: u32,
+    #[serde(default)]
+    pub kills: u32,
+    #[serde(default)]
+    pub deaths: u32,
+    #[serde(default)]
+    pub assists: u32,
+    #[serde(default)]
+    pub item_ids: Vec<i32>,
+    #[serde(default)]
+    pub is_active_player: bool,
+}
+
+/// Aggregated enemy champion threat derived from `ChampionKill` events where the local player died.
+/// Strictly zero PII: stores enemy champion identifiers and kill/assist counts only.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct LiveDeathThreat {
+    pub champion_name: String,
+    pub raw_champion_name: String,
+    pub killer_count: u32,
+    pub assist_count: u32,
 }
 
 /// Snapshot of the local player's in-game state from the Live Client Data API (`127.0.0.1:2999`).
@@ -141,6 +163,10 @@ pub struct LiveGameState {
     pub game_started_event: bool,
     #[serde(default)]
     pub players: Vec<LivePlayerEntry>,
+    #[serde(default)]
+    pub active_team: Option<LoadingTeamSide>,
+    #[serde(default)]
+    pub death_threats: Vec<LiveDeathThreat>,
 }
 
 /// Strictly anonymized end-of-game participant record (zero PII: no names, PUUIDs, or Riot IDs).
