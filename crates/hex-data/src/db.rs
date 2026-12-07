@@ -159,6 +159,8 @@ pub struct DynamicBuildPlan {
     pub win_rate: f64,
     pub items: Vec<BuildItemInfo>,
     #[serde(default)]
+    pub situational_items: Vec<BuildItemInfo>,
+    #[serde(default)]
     pub situation_summary: Option<String>,
 }
 
@@ -890,6 +892,7 @@ impl MetaEngine {
                     situational_tag: None,
                 },
             ],
+            situational_items: Vec::new(),
             situation_summary: None,
         }
     }
@@ -1316,6 +1319,7 @@ fn query_hero_builds(
             playstyle_tag,
             win_rate,
             items: parse_core_items(&items_json, owned_item_ids),
+            situational_items: Vec::new(),
             situation_summary: None,
         })
         .filter(|plan| !plan.items.is_empty())

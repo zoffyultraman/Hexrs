@@ -10,9 +10,9 @@ pub const SIDEBAR_WIDTH_DIP: f32 = 320.0;
 pub const DIAGNOSTICS_WIDTH_DIP: f32 = 440.0;
 pub const DIAGNOSTICS_HEIGHT_DIP: f32 = 560.0;
 
-/// Compact in-game corner HUD dimensions in DIPs.
+/// Compact in-game corner HUD dimensions in DIPs (6 core items + 3 situational slots).
 pub const IN_GAME_HUD_WIDTH_DIP: f32 = 324.0;
-pub const IN_GAME_HUD_HEIGHT_DIP: f32 = 204.0;
+pub const IN_GAME_HUD_HEIGHT_DIP: f32 = 304.0;
 pub const IN_GAME_HUD_COLLAPSED_HEIGHT_DIP: f32 = 46.0;
 
 const CARD_WIDTH_RATIO: f32 = 0.78;
@@ -49,8 +49,8 @@ pub fn compute_team_strip_width_dip(target_width_dip: f32) -> f32 {
 /// Corner anchor for the compact in-game HUD card.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OverlayCorner {
-    TopLeft,
     #[default]
+    TopLeft,
     TopRight,
 }
 
@@ -1976,8 +1976,8 @@ mod tests {
     }
 
     #[test]
-    fn overlay_corner_defaults_to_top_right() {
-        assert_eq!(OverlayCorner::default(), OverlayCorner::TopRight);
+    fn overlay_corner_defaults_to_top_left() {
+        assert_eq!(OverlayCorner::default(), OverlayCorner::TopLeft);
     }
 
     #[test]

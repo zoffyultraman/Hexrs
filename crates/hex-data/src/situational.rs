@@ -133,9 +133,12 @@ enum OwnArchetype {
     AdFighter,
 }
 
+const MAX_SITUATIONAL_ITEMS: usize = 3;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ApplyOutcome {
-    Applied,
+    Added,
+    AlreadyInBase,
     AlreadyOwned,
     Conflict,
     Skipped,
@@ -419,84 +422,58 @@ fn player_owns_any(items: &[BuildItemInfo], owned_item_ids: &[i32], group: &[i32
     })
 }
 
-fn try_apply_counter_item(
-    items: &mut [BuildItemInfo],
+fn try_push_situational_item(
+    base_items: &[BuildItemInfo],
+    situational: &mut Vec<BuildItemInfo>,
     owned_item_ids: &[i32],
-    protected_core: &[usize],
-    locked_slots: &mut [bool],
-    replacements_used: &mut usize,
     candidate_id: i32,
     tag: &str,
 ) -> ApplyOutcome {
-    // 1. Already present in recommendation list: attach situational tag in-place without duplicating.
-    if let Some(existing_idx) = items.iter().position(|it| it.id == candidate_id) {
-        if items[existing_idx].situational_tag.is_none() {
-            items[existing_idx].situational_tag = Some(tag.to_owned());
-        }
-        locked_slots[existing_idx] = true;
-        return ApplyOutcome::Applied;
-    }
-
-    // 2. Player already owns the target item outside the 6-item list.
-    if owned_item_ids.contains(&candidate_id) {
-        return ApplyOutcome::AlreadyOwned;
-    }
-
-    // 3. Enforce strict unique-passive mutual exclusion groups.
-    if let Some(group) = exclusive_group(candidate_id) {
-        if player_owns_any(items, owned_item_ids, group) {
-            return ApplyOutcome::Conflict;
-        }
-        // Lifeline (`3156` Maw vs Sterak's/Shieldbow/Seraph's): never replace a retained Lifeline item.
-        if LIFELINE_GROUP.contains(&candidate_id)
-            && items.iter().any(|it| LIFELINE_GROUP.contains(&it.id))
-        {
-            return ApplyOutcome::Conflict;
-        }
-        // Percent pen groups (`3036 -> 3033`, `3137 -> 3135`, etc.): swap unowned unlocked sibling in-place.
-        if let Some(sibling_idx) = items.iter().position(|it| group.contains(&it.id)) {
-            if items[sibling_idx].already_owned || locked_slots[sibling_idx] {
-                return ApplyOutcome::Conflict;
-            }
-            if *replacements_used >= 2 {
-                return ApplyOutcome::Skipped;
-            }
-            items[sibling_idx] = BuildItemInfo {
-                id: candidate_id,
-                name_zh: lookup_item_name_zh(candidate_id).to_owned(),
-                already_owned: false,
-                situational_tag: Some(tag.to_owned()),
-            };
-            locked_slots[sibling_idx] = true;
-            *replacements_used += 1;
-            return ApplyOutcome::Applied;
-        }
-    }
-
-    // 4. Replace the last unowned, non-boot, non-core, unlocked slot (max 2 flexible slots).
-    if *replacements_used >= 2 {
+    if situational.len() >= MAX_SITUATIONAL_ITEMS {
         return ApplyOutcome::Skipped;
     }
 
-    let replace_idx = (0..items.len()).rev().find(|&idx| {
-        !items[idx].already_owned
-            && !is_tier2_boot(items[idx].id)
-            && !protected_core.contains(&idx)
-            && !locked_slots[idx]
-    });
+    // 1. Do not duplicate an item already present in the standard 6-item build or situational row.
+    if base_items.iter().any(|it| it.id == candidate_id) {
+        return ApplyOutcome::AlreadyInBase;
+    }
+    if situational.iter().any(|it| it.id == candidate_id) {
+        return ApplyOutcome::Skipped;
+    }
 
-    if let Some(idx) = replace_idx {
-        items[idx] = BuildItemInfo {
-            id: candidate_id,
-            name_zh: lookup_item_name_zh(candidate_id).to_owned(),
-            already_owned: false,
-            situational_tag: Some(tag.to_owned()),
-        };
-        locked_slots[idx] = true;
-        *replacements_used += 1;
-        ApplyOutcome::Applied
+    // 2. Enforce strict unique-passive mutual exclusion against owned items and existing selections.
+    if let Some(group) = exclusive_group(candidate_id) {
+        let already_owns_candidate = owned_item_ids.contains(&candidate_id);
+        let owns_other_in_group = group
+            .iter()
+            .any(|&id| id != candidate_id && owned_item_ids.contains(&id));
+        if owns_other_in_group {
+            return ApplyOutcome::Conflict;
+        }
+        // Lifeline (`3156` Maw vs Sterak's/Shieldbow/Seraph's): also avoid recommending a second
+        // Lifeline item when the standard 6-item path already relies on one.
+        if LIFELINE_GROUP.contains(&candidate_id)
+            && !already_owns_candidate
+            && base_items.iter().any(|it| LIFELINE_GROUP.contains(&it.id))
+        {
+            return ApplyOutcome::Conflict;
+        }
+        if situational.iter().any(|it| group.contains(&it.id)) {
+            return ApplyOutcome::Conflict;
+        }
+    }
+
+    let already_owned = owned_item_ids.contains(&candidate_id);
+    situational.push(BuildItemInfo {
+        id: candidate_id,
+        name_zh: lookup_item_name_zh(candidate_id).to_owned(),
+        already_owned,
+        situational_tag: Some(tag.to_owned()),
+    });
+    if already_owned {
+        ApplyOutcome::AlreadyOwned
     } else {
-        ApplyOutcome::Skipped
+        ApplyOutcome::Added
     }
 }
 
@@ -538,65 +515,29 @@ fn build_situation_summary(profile: &MatchThreatProfile) -> Option<String> {
     }
 }
 
-/// Conservatively adapts a base 6-item build plan for the active match threat profile.
+/// Computes up to 3 independent situational counter items (`situational_items`) for the active
+/// match threat profile while leaving the standard 6-item core build (`items`) completely intact.
 ///
 /// Guarantees:
-/// - Never overwrites items with `already_owned == true`.
-/// - Preserves at least the first 2 non-boot core items (except in-place `% armor/magic pen` sibling swaps).
+/// - Never mutates or overwrites any slot in `base_plan.items`.
+/// - Deduplicates against `base_plan.items` and existing `situational_items`.
 /// - Enforces unique-passive mutual exclusion for percent armor pen, percent magic pen, and Lifeline.
-/// - Applies at most 1 boot adaptation (Rule 1) and at most 2 flexible counter replacements (Rule 2).
+/// - Leaves `situational_items` empty when no threat thresholds trigger (e.g. early balanced match).
 pub fn adapt_build_for_situation(
     mut base_plan: DynamicBuildPlan,
     own: &OwnHeroContext,
     owned_item_ids: &[i32],
     profile: &MatchThreatProfile,
 ) -> DynamicBuildPlan {
+    base_plan.situational_items.clear();
+    base_plan.situation_summary = None;
+
     if profile.enemy_count == 0 || base_plan.items.is_empty() {
         return base_plan;
     }
 
     let archetype = infer_own_archetype(own, &base_plan);
-    let protected_core: Vec<usize> = base_plan
-        .items
-        .iter()
-        .enumerate()
-        .filter(|(_, it)| !is_tier2_boot(it.id))
-        .take(2)
-        .map(|(idx, _)| idx)
-        .collect();
-
-    // Rule 1: Defensive Tier-2 boot adaptation when player owns no Tier-2 boots yet.
-    if !player_owns_any(&base_plan.items, owned_item_ids, TIER2_BOOTS) {
-        if let Some(boot_idx) = base_plan
-            .items
-            .iter()
-            .position(|it| !it.already_owned && is_tier2_boot(it.id))
-        {
-            let target_boot = if profile.cc_score_sum >= 2.6 || profile.ap_share >= 0.66 {
-                Some((3111, "水银鞋"))
-            } else if profile.ad_share >= 0.68 {
-                Some((3047, "铁板靴"))
-            } else {
-                None
-            };
-            if let Some((boot_id, boot_tag)) = target_boot {
-                if base_plan.items[boot_idx].id == boot_id {
-                    base_plan.items[boot_idx].situational_tag = Some(boot_tag.to_owned());
-                } else {
-                    base_plan.items[boot_idx] = BuildItemInfo {
-                        id: boot_id,
-                        name_zh: lookup_item_name_zh(boot_id).to_owned(),
-                        already_owned: false,
-                        situational_tag: Some(boot_tag.to_owned()),
-                    };
-                }
-            }
-        }
-    }
-
-    // Rule 2: Up to 2 flexible counter slots ordered by priority.
-    let mut locked_slots = vec![false; base_plan.items.len()];
-    let mut replacements_used = 0usize;
+    let mut situational: Vec<BuildItemInfo> = Vec::with_capacity(MAX_SITUATIONAL_ITEMS);
 
     // Priority 1: Grievous Wounds (`重伤`).
     if profile.heal_score >= 2.2 && !player_owns_any(&base_plan.items, owned_item_ids, GW_ITEMS) {
@@ -606,12 +547,10 @@ pub fn adapt_build_for_situation(
             OwnArchetype::ApMage => 3165,
             OwnArchetype::Tank => 3075,
         };
-        let _ = try_apply_counter_item(
-            &mut base_plan.items,
+        let _ = try_push_situational_item(
+            &base_plan.items,
+            &mut situational,
             owned_item_ids,
-            &protected_core,
-            &mut locked_slots,
-            &mut replacements_used,
             gw_item,
             "重伤",
         );
@@ -627,12 +566,10 @@ pub fn adapt_build_for_situation(
                 | OwnArchetype::AdFighter
         )
     {
-        let _ = try_apply_counter_item(
-            &mut base_plan.items,
+        let _ = try_push_situational_item(
+            &base_plan.items,
+            &mut situational,
             owned_item_ids,
-            &protected_core,
-            &mut locked_slots,
-            &mut replacements_used,
             6695,
             "破盾",
         );
@@ -648,12 +585,10 @@ pub fn adapt_build_for_situation(
             OwnArchetype::ApMage | OwnArchetype::Tank => None,
         };
         if let Some((item_id, tag)) = armor_counter {
-            let _ = try_apply_counter_item(
-                &mut base_plan.items,
+            let _ = try_push_situational_item(
+                &base_plan.items,
+                &mut situational,
                 owned_item_ids,
-                &protected_core,
-                &mut locked_slots,
-                &mut replacements_used,
                 item_id,
                 tag,
             );
@@ -663,12 +598,10 @@ pub fn adapt_build_for_situation(
     if (profile.high_mr_enemies >= 2 || profile.enemy_mr_items >= 3)
         && archetype == OwnArchetype::ApMage
     {
-        let _ = try_apply_counter_item(
-            &mut base_plan.items,
+        let _ = try_push_situational_item(
+            &base_plan.items,
+            &mut situational,
             owned_item_ids,
-            &protected_core,
-            &mut locked_slots,
-            &mut replacements_used,
             3135,
             "法穿",
         );
@@ -681,12 +614,10 @@ pub fn adapt_build_for_situation(
             OwnArchetype::Tank | OwnArchetype::AdAssassin | OwnArchetype::AdFighter => None,
         };
         if let Some((item_id, tag)) = hp_counter {
-            let _ = try_apply_counter_item(
-                &mut base_plan.items,
+            let _ = try_push_situational_item(
+                &base_plan.items,
+                &mut situational,
                 owned_item_ids,
-                &protected_core,
-                &mut locked_slots,
-                &mut replacements_used,
                 item_id,
                 tag,
             );
@@ -697,45 +628,37 @@ pub fn adapt_build_for_situation(
     if profile.ap_share >= 0.64 || profile.ap_killer_deaths >= 2 {
         match archetype {
             OwnArchetype::Tank => {
-                let res = try_apply_counter_item(
-                    &mut base_plan.items,
+                let res = try_push_situational_item(
+                    &base_plan.items,
+                    &mut situational,
                     owned_item_ids,
-                    &protected_core,
-                    &mut locked_slots,
-                    &mut replacements_used,
                     2504,
                     "抗AP",
                 );
-                if res == ApplyOutcome::AlreadyOwned {
-                    let _ = try_apply_counter_item(
-                        &mut base_plan.items,
+                if matches!(res, ApplyOutcome::AlreadyInBase | ApplyOutcome::AlreadyOwned) {
+                    let _ = try_push_situational_item(
+                        &base_plan.items,
+                        &mut situational,
                         owned_item_ids,
-                        &protected_core,
-                        &mut locked_slots,
-                        &mut replacements_used,
                         4401,
                         "抗AP",
                     );
                 }
             }
             OwnArchetype::AdOnHit => {
-                let _ = try_apply_counter_item(
-                    &mut base_plan.items,
+                let _ = try_push_situational_item(
+                    &base_plan.items,
+                    &mut situational,
                     owned_item_ids,
-                    &protected_core,
-                    &mut locked_slots,
-                    &mut replacements_used,
                     3091,
                     "抗AP",
                 );
             }
             OwnArchetype::AdCrit | OwnArchetype::AdFighter | OwnArchetype::AdAssassin => {
-                let maw_res = try_apply_counter_item(
-                    &mut base_plan.items,
+                let maw_res = try_push_situational_item(
+                    &base_plan.items,
+                    &mut situational,
                     owned_item_ids,
-                    &protected_core,
-                    &mut locked_slots,
-                    &mut replacements_used,
                     3156,
                     "抗AP",
                 );
@@ -744,24 +667,20 @@ pub fn adapt_build_for_situation(
                         OwnArchetype::AdFighter => 2504,
                         _ => 3091,
                     };
-                    let _ = try_apply_counter_item(
-                        &mut base_plan.items,
+                    let _ = try_push_situational_item(
+                        &base_plan.items,
+                        &mut situational,
                         owned_item_ids,
-                        &protected_core,
-                        &mut locked_slots,
-                        &mut replacements_used,
                         fallback,
                         "抗AP",
                     );
                 }
             }
             OwnArchetype::ApMage => {
-                let _ = try_apply_counter_item(
-                    &mut base_plan.items,
+                let _ = try_push_situational_item(
+                    &base_plan.items,
+                    &mut situational,
                     owned_item_ids,
-                    &protected_core,
-                    &mut locked_slots,
-                    &mut replacements_used,
                     3102,
                     "抗AP",
                 );
@@ -770,12 +689,10 @@ pub fn adapt_build_for_situation(
     }
 
     if profile.crit_threat_weight >= 1.8 && archetype == OwnArchetype::Tank {
-        let _ = try_apply_counter_item(
-            &mut base_plan.items,
+        let _ = try_push_situational_item(
+            &base_plan.items,
+            &mut situational,
             owned_item_ids,
-            &protected_core,
-            &mut locked_slots,
-            &mut replacements_used,
             3143,
             "抗暴击",
         );
@@ -790,18 +707,41 @@ pub fn adapt_build_for_situation(
                 (3026, "防刺客")
             }
         };
-        let _ = try_apply_counter_item(
-            &mut base_plan.items,
+        let _ = try_push_situational_item(
+            &base_plan.items,
+            &mut situational,
             owned_item_ids,
-            &protected_core,
-            &mut locked_slots,
-            &mut replacements_used,
             ad_counter.0,
             ad_counter.1,
         );
     }
 
-    base_plan.situation_summary = build_situation_summary(profile);
+    // Priority 5: Defensive Tier-2 boot recommendation when player owns no Tier-2 boots yet.
+    if !player_owns_any(&base_plan.items, owned_item_ids, TIER2_BOOTS) {
+        let target_boot = if profile.cc_score_sum >= 2.6 || profile.ap_share >= 0.66 {
+            Some((3111, "水银鞋"))
+        } else if profile.ad_share >= 0.68 {
+            Some((3047, "铁板靴"))
+        } else {
+            None
+        };
+        if let Some((boot_id, boot_tag)) = target_boot {
+            let _ = try_push_situational_item(
+                &base_plan.items,
+                &mut situational,
+                owned_item_ids,
+                boot_id,
+                boot_tag,
+            );
+        }
+    }
+
+    base_plan.situation_summary = if situational.is_empty() {
+        None
+    } else {
+        build_situation_summary(profile)
+    };
+    base_plan.situational_items = situational;
     base_plan
 }
 
@@ -826,6 +766,7 @@ mod tests {
                 .iter()
                 .map(|&id| make_item(id, owned.contains(&id)))
                 .collect(),
+            situational_items: Vec::new(),
             situation_summary: None,
         }
     }
@@ -904,17 +845,23 @@ mod tests {
             playstyle_tag: "前排坦克".to_owned(),
         };
         let base = make_plan("前排坦克", &[3068, 3084, 3047, 3075, 3742, 3110], &[]);
+        let base_ids: Vec<i32> = base.items.iter().map(|i| i.id).collect();
         let adapted = adapt_build_for_situation(base, &own, &[], &profile);
 
-        // Boots swapped from 3047 to 3111 (Mercs) and Kaenic Rookern (2504) inserted for AP threat.
+        // Standard 6 items stay untouched; situational row receives Kaenic (2504) + Mercs (3111).
+        assert_eq!(
+            adapted.items.iter().map(|i| i.id).collect::<Vec<_>>(),
+            base_ids
+        );
         assert!(adapted
-            .items
-            .iter()
-            .any(|i| i.id == 3111 && i.situational_tag.as_deref() == Some("水银鞋")));
-        assert!(adapted
-            .items
+            .situational_items
             .iter()
             .any(|i| i.id == 2504 && i.situational_tag.as_deref() == Some("抗AP")));
+        assert!(adapted
+            .situational_items
+            .iter()
+            .any(|i| i.id == 3111 && i.situational_tag.as_deref() == Some("水银鞋")));
+        assert!(adapted.situational_items.len() <= MAX_SITUATIONAL_ITEMS);
         assert!(adapted
             .situation_summary
             .as_deref()
@@ -923,7 +870,7 @@ mod tests {
     }
 
     #[test]
-    fn swaps_ldr_to_mortal_reminder_in_place_for_high_healing_without_duplicates() {
+    fn puts_mortal_reminder_in_situational_slots_while_keeping_base_6_items_intact() {
         let enemies = vec![
             SituationalEnemyInput {
                 hero_id: Some(266), // Aatrox
@@ -959,16 +906,20 @@ mod tests {
             playstyle_tag: "暴击流".to_owned(),
             ..Default::default()
         };
-        let base = make_plan("暴击流", &[6672, 3031, 3006, 3036, 3046, 3072], &[]);
+        let base_ids = [6672, 3031, 3006, 3036, 3046, 3072];
+        let base = make_plan("暴击流", &base_ids, &[]);
         let adapted = adapt_build_for_situation(base, &own, &[], &profile);
 
-        // Slot 3 (3036 LDR) swapped in-place to 3033 Mortal Reminder; 3036 is gone, no duplicate pen.
-        assert_eq!(adapted.items[3].id, 3033);
-        assert_eq!(adapted.items[3].situational_tag.as_deref(), Some("重伤"));
-        assert!(!adapted.items.iter().any(|i| i.id == 3036));
-        // First 2 core items preserved.
-        assert_eq!(adapted.items[0].id, 6672);
-        assert_eq!(adapted.items[1].id, 3031);
+        // Base 6 items remain completely intact.
+        assert_eq!(
+            adapted.items.iter().map(|i| i.id).collect::<Vec<_>>(),
+            base_ids.to_vec()
+        );
+        // Situational row suggests Mortal Reminder (3033) for Grievous Wounds.
+        assert!(adapted
+            .situational_items
+            .iter()
+            .any(|i| i.id == 3033 && i.situational_tag.as_deref() == Some("重伤")));
     }
 
     #[test]
@@ -990,27 +941,27 @@ mod tests {
         };
         // Sterak's Gage (3053) is in the build & owned -> must NOT recommend Maw (3156), fall back to 2504 Kaenic.
         let owned = [3078, 3053];
-        let base = make_plan("战士", &[3078, 3053, 3047, 6333, 3071, 3748], &owned);
+        let base_ids = [3078, 3053, 3047, 6333, 3071, 3748];
+        let base = make_plan("战士", &base_ids, &owned);
         let adapted = adapt_build_for_situation(base, &own, &owned, &profile);
 
-        assert!(!adapted.items.iter().any(|i| i.id == 3156));
+        assert!(!adapted.situational_items.iter().any(|i| i.id == 3156));
         assert!(adapted
-            .items
+            .situational_items
             .iter()
             .any(|i| i.id == 2504 && i.situational_tag.as_deref() == Some("抗AP")));
-        assert_eq!(adapted.items[0].id, 3078);
-        assert_eq!(adapted.items[1].id, 3053);
+        assert_eq!(
+            adapted.items.iter().map(|i| i.id).collect::<Vec<_>>(),
+            base_ids.to_vec()
+        );
     }
 
     #[test]
-    fn never_overwrites_already_owned_items_or_boots() {
-        let profile = MatchThreatProfile {
+    fn leaves_situational_slots_empty_when_no_threat_triggers_and_respects_owned_pen_conflicts() {
+        let balanced_profile = MatchThreatProfile {
             enemy_count: 5,
-            ad_share: 0.15,
-            ap_share: 0.85,
-            heal_score: 4.0,
-            cc_score_sum: 4.0,
-            ap_killer_deaths: 3,
+            ad_share: 0.50,
+            ap_share: 0.50,
             ..Default::default()
         };
         let own = OwnHeroContext {
@@ -1020,12 +971,38 @@ mod tests {
             playstyle_tag: "暴击流".to_owned(),
             ..Default::default()
         };
-        let owned = [6672, 3031, 3006, 3036, 3046, 3072];
-        let base = make_plan("暴击流", &owned, &owned);
-        let adapted = adapt_build_for_situation(base, &own, &owned, &profile);
+        let base_ids = [6672, 3031, 3006, 3036, 3046, 3072];
+        let adapted_early = adapt_build_for_situation(
+            make_plan("暴击流", &base_ids, &[]),
+            &own,
+            &[],
+            &balanced_profile,
+        );
+        assert!(adapted_early.situational_items.is_empty());
+        assert!(adapted_early.situation_summary.is_none());
 
-        let result_ids: Vec<i32> = adapted.items.iter().map(|i| i.id).collect();
-        assert_eq!(result_ids, owned.to_vec());
+        // When player already owns LDR (3036) & Berserker's (3006), do not recommend Mortal Reminder (3033) or boots.
+        let threat_profile = MatchThreatProfile {
+            enemy_count: 5,
+            ad_share: 0.50,
+            ap_share: 0.50,
+            heal_score: 4.0,
+            cc_score_sum: 4.0,
+            ..Default::default()
+        };
+        let owned = [6672, 3031, 3006, 3036];
+        let adapted_owned = adapt_build_for_situation(
+            make_plan("暴击流", &base_ids, &owned),
+            &own,
+            &owned,
+            &threat_profile,
+        );
+        assert!(!adapted_owned.situational_items.iter().any(|i| i.id == 3033));
+        assert!(!adapted_owned.situational_items.iter().any(|i| i.id == 3111));
+        assert_eq!(
+            adapted_owned.items.iter().map(|i| i.id).collect::<Vec<_>>(),
+            base_ids.to_vec()
+        );
     }
 
     #[test]
@@ -1070,15 +1047,15 @@ mod tests {
         let assassin_base = make_plan("穿甲刺客", &[3142, 6692, 3158, 6696, 3814, 6701], &[]);
         let assassin_adapted = adapt_build_for_situation(assassin_base, &assassin_own, &[], &profile);
         assert!(assassin_adapted
-            .items
+            .situational_items
             .iter()
             .any(|i| i.id == 6695 && i.situational_tag.as_deref() == Some("破盾")));
         assert!(assassin_adapted
-            .items
+            .situational_items
             .iter()
             .any(|i| i.id == 6694 && i.situational_tag.as_deref() == Some("破甲")));
 
-        // 2. Heavy crit enemies -> Tank builds Randuin's Omen (3143) tagged `抗暴击`.
+        // 2. Heavy crit enemies -> Tank gets Randuin's Omen (3143) tagged `抗暴击` in situational row.
         let crit_enemies = vec![
             SituationalEnemyInput {
                 hero_id: Some(157), // Yasuo
@@ -1111,7 +1088,7 @@ mod tests {
         let tank_base = make_plan("坦克", &[3068, 3084, 3111, 3075, 3742, 3065], &[]);
         let tank_adapted = adapt_build_for_situation(tank_base, &tank_own, &[], &crit_profile);
         assert!(tank_adapted
-            .items
+            .situational_items
             .iter()
             .any(|i| i.id == 3143 && i.situational_tag.as_deref() == Some("抗暴击")));
     }

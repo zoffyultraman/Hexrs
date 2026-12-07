@@ -15,8 +15,8 @@ use hex_core::{
 };
 use hex_data::{
     spawn_app_update_check, spawn_background_update, AppUpdateConfig, AppUpdateOutcome,
-    AugmentEvaluation, BenchHighlight, DynamicBuildPlan, EogReporter, HeroPreview, HeroStats,
-    IconCache, MetaEngine, TeamRecommendations, UpdateOutcome, UpdaterConfig,
+    AugmentEvaluation, BenchHighlight, BuildItemInfo, DynamicBuildPlan, EogReporter, HeroPreview,
+    HeroStats, IconCache, MetaEngine, TeamRecommendations, UpdateOutcome, UpdaterConfig,
     DEFAULT_RELEASES_PAGE_URL,
 };
 use hex_vision::{
@@ -166,7 +166,7 @@ pub struct HexrsApp {
     topmost_reassert_logged: bool,
     auto_elevation_prompted: bool,
     last_auto_expanded_hero_id: Option<i32>,
-    last_logged_hud_signature: Option<(Option<i32>, usize, bool)>,
+    last_logged_hud_signature: Option<(Option<i32>, usize, usize, bool)>,
     rating_titles: RatingTitlesConfig,
     rating_titles_mtime: Option<std::time::SystemTime>,
 }
@@ -749,17 +749,24 @@ impl HexrsApp {
             if plan.situation_summary.is_none() {
                 plan.situation_summary = Some("敌偏AP·需重伤".to_owned());
             }
-            if !plan.items.iter().any(|i| i.situational_tag.is_some()) {
-                let target_idx = if plan.items.len() > 3 {
-                    3
-                } else {
-                    plan.items.len().saturating_sub(1)
-                };
-                if let Some(item) = plan.items.get_mut(target_idx) {
-                    item.situational_tag = Some("重伤".to_owned());
-                }
+            if plan.situational_items.is_empty() {
+                plan.situational_items = vec![
+                    BuildItemInfo {
+                        id: 3033,
+                        name_zh: "凡性的提醒".to_owned(),
+                        already_owned: false,
+                        situational_tag: Some("重伤".to_owned()),
+                    },
+                    BuildItemInfo {
+                        id: 3091,
+                        name_zh: "智慧末刃".to_owned(),
+                        already_owned: false,
+                        situational_tag: Some("抗AP".to_owned()),
+                    },
+                ];
             }
         }
+        self.refresh_active_icons();
     }
 
     /// Opens the diagnostics panel, clears any active UI previews, and syncs tray check state.
@@ -2276,6 +2283,10 @@ impl HexrsApp {
         let sig = (
             self.active_hero_id,
             self.dynamic_build.as_ref().map(|p| p.items.len()).unwrap_or(0),
+            self.dynamic_build
+                .as_ref()
+                .map(|p| p.situational_items.len())
+                .unwrap_or(0),
             self.dynamic_build.is_some(),
         );
         if self.last_logged_hud_signature != Some(sig) {
@@ -2284,6 +2295,7 @@ impl HexrsApp {
                 ?hero_id,
                 hero_name = ?self.active_hero_name_zh,
                 item_count = sig.1,
+                situational_count = sig.2,
                 "updated in-game equipment HUD"
             );
         }
@@ -2297,7 +2309,12 @@ impl HexrsApp {
             .and_then(|id| self.icon_cache.champion_icon(id, self.active_hero_alias.as_deref()));
 
         if let Some(plan) = self.dynamic_build.as_ref() {
-            for item in plan.items.iter().take(6) {
+            for item in plan
+                .items
+                .iter()
+                .take(6)
+                .chain(plan.situational_items.iter().take(3))
+            {
                 if let Some(path) = self.icon_cache.item_icon(item.id) {
                     self.item_icons.insert(item.id, path);
                 }
@@ -3348,7 +3365,7 @@ fn render_diagnostics_panel(app: &HexrsApp, cx: &mut Context<HexrsApp>) -> Div {
                             div()
                                 .text_xs()
                                 .text_color(theme::text_muted())
-                                .child("提示：局内按住 Tab 可在战绩面板两侧查看双方 10 人数据（松手隐藏）；右上角出装窗可点标题栏「收起/展开」，预览时右键托盘“显示诊断面板”即可切回。"),
+                                .child("提示：局内按住 Tab 可在战绩面板两侧查看双方 10 人数据（松手隐藏）；左上角出装窗可点标题栏「收起/展开」，预览时右键托盘“显示诊断面板”即可切回。"),
                         ),
                 )
                 .child(

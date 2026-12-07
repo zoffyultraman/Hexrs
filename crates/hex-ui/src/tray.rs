@@ -58,7 +58,7 @@ impl TrayController {
         let version_item = MenuItem::new(format!("版本: {app_version}"), false, None);
         let ocr_status_item = MenuItem::new("OCR: 检测中…", false, None);
         let toggle_overlay_item = CheckMenuItem::new("显示悬浮窗", true, true, None);
-        let toggle_corner_item = MenuItem::new("局内位置: 右上角 (点击切左上角)", true, None);
+        let toggle_corner_item = MenuItem::new("局内位置: 左上角 (点击切右上角)", true, None);
         let toggle_diagnostics_item = CheckMenuItem::new("显示诊断面板", true, false, None);
         let toggle_telemetry_item = CheckMenuItem::new("匿名众包战绩上报", true, true, None);
         let check_app_update_item = MenuItem::new("检查软件版本更新", true, None);

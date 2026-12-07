@@ -1,4 +1,4 @@
-//! In-game overlay views: compact `324x204` corner HUD and non-blocking 3-column S+~D augment strip.
+//! In-game overlay views: compact `324x304` corner HUD (6 core + 3 situational slots) and non-blocking 3/4-column S+~D augment strip.
 
 use std::path::PathBuf;
 
@@ -44,10 +44,10 @@ pub fn render_in_game_overlay(app: &HexrsApp, cx: &mut Context<HexrsApp>) -> Div
         .as_ref()
         .map(|plan| plan.playstyle_tag.clone())
         .filter(|tag| !tag.is_empty());
-    let is_situational_badge = situation_summary.is_some();
-    let header_badge = situation_summary.or(playstyle_tag);
 
     if app.in_game_hud_collapsed {
+        let is_situational_badge = situation_summary.is_some();
+        let collapsed_badge = situation_summary.or(playstyle_tag);
         return components::hud_container(
             theme::overlay_card_bg(),
             Some(theme::border_subtle()),
@@ -67,7 +67,7 @@ pub fn render_in_game_overlay(app: &HexrsApp, cx: &mut Context<HexrsApp>) -> Div
         .child(render_hero_identity(
             app.active_hero_icon.clone(),
             hero_name,
-            header_badge,
+            collapsed_badge,
             is_situational_badge,
             true,
         ))
@@ -91,8 +91,8 @@ pub fn render_in_game_overlay(app: &HexrsApp, cx: &mut Context<HexrsApp>) -> Div
     .child(render_hero_header(
         app.active_hero_icon.clone(),
         hero_name,
-        header_badge,
-        is_situational_badge,
+        playstyle_tag,
+        false,
         cx,
     ))
     .child(render_item_grid(app, app.dynamic_build.as_ref()))
@@ -491,7 +491,7 @@ fn render_item_grid(app: &HexrsApp, build: Option<&DynamicBuildPlan>) -> Div {
     let Some(plan) = build else {
         return div()
             .w_full()
-            .h(px(142.0))
+            .flex_1()
             .flex()
             .items_center()
             .justify_center()
@@ -503,7 +503,7 @@ fn render_item_grid(app: &HexrsApp, build: Option<&DynamicBuildPlan>) -> Div {
     if plan.items.is_empty() {
         return div()
             .w_full()
-            .h(px(142.0))
+            .flex_1()
             .flex()
             .items_center()
             .justify_center()
@@ -513,7 +513,7 @@ fn render_item_grid(app: &HexrsApp, build: Option<&DynamicBuildPlan>) -> Div {
     }
 
     let items: Vec<&BuildItemInfo> = plan.items.iter().take(6).collect();
-    let mut grid = div()
+    let mut core_grid = div()
         .w_full()
         .h(px(142.0))
         .flex()
@@ -537,10 +537,89 @@ fn render_item_grid(app: &HexrsApp, build: Option<&DynamicBuildPlan>) -> Div {
         for _ in chunk.len()..3 {
             row = row.child(div().w(px(96.0)).h(px(66.0)));
         }
-        grid = grid.child(row);
+        core_grid = core_grid.child(row);
     }
 
-    grid
+    let situation_summary = plan
+        .situation_summary
+        .as_deref()
+        .filter(|s| !s.is_empty());
+
+    let situational_header = div()
+        .w_full()
+        .h(px(16.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .child(
+            div()
+                .text_size(px(10.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::gold())
+                .child("局势动态推荐"),
+        )
+        .when_some(situation_summary, |row, summary| {
+            row.child(
+                div()
+                    .px(px(5.0))
+                    .py(px(1.0))
+                    .rounded(px(2.0))
+                    .bg(theme::gold_dim())
+                    .border_1()
+                    .border_color(theme::border_gold())
+                    .text_size(px(9.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::gold())
+                    .child(truncate_label(summary, 10)),
+            )
+        });
+
+    let mut situational_row = div()
+        .w_full()
+        .h(px(68.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(6.0));
+    for idx in 0..3 {
+        if let Some(item) = plan.situational_items.get(idx) {
+            let icon_path = app.item_icons.get(&item.id).cloned();
+            situational_row = situational_row.child(render_item_slot(item, icon_path));
+        } else {
+            situational_row = situational_row.child(render_empty_situational_slot());
+        }
+    }
+
+    let situational_section = div()
+        .w_full()
+        .pt(px(5.0))
+        .border_t_1()
+        .border_color(theme::border_subtle())
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .child(situational_header)
+        .child(situational_row);
+
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(5.0))
+        .child(core_grid)
+        .child(situational_section)
+}
+
+fn render_empty_situational_slot() -> Div {
+    div()
+        .w(px(96.0))
+        .h(px(66.0))
+        .rounded(px(4.0))
+        .bg(theme::bg_surface())
+        .border_1()
+        .border_color(theme::border_cool())
 }
 
 fn render_item_slot(item: &BuildItemInfo, icon_path: Option<PathBuf>) -> Div {
