@@ -110,6 +110,22 @@ pub struct Win32WindowCommand {
     pub action: Win32WindowAction,
 }
 
+/// Zero-PII Win32 runtime diagnostic snapshot for in-game overlay visibility troubleshooting.
+#[derive(Debug, Clone, Default)]
+pub struct InGameOverlayDiagSnapshot {
+    pub quns: &'static str,
+    pub own_visible: bool,
+    pub own_ex_style: u32,
+    pub own_uses_dcomp: bool,
+    pub own_topmost: bool,
+    pub game_style: u32,
+    pub game_ex_style: u32,
+    pub game_topmost: bool,
+    pub fg_class: String,
+    pub fg_pid: u32,
+    pub behind_game: bool,
+}
+
 /// Screen-space window geometry and DPI metadata for a target client window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WindowRectInfo {
@@ -391,27 +407,32 @@ mod imp {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_TAB,
     };
-    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::Shell::{
+        SHQueryUserNotificationState, ShellExecuteW, QUNS_ACCEPTS_NOTIFICATIONS, QUNS_APP,
+        QUNS_BUSY, QUNS_NOT_PRESENT, QUNS_PRESENTATION_MODE, QUNS_QUIET_TIME,
+        QUNS_RUNNING_D3D_FULL_SCREEN,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, FindWindowW, GetClassNameW, GetForegroundWindow, GetSystemMetrics, GetWindow,
-        GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-        IsWindowVisible, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-        SystemParametersInfoW, GWL_EXSTYLE, GW_HWNDPREV, HWND_TOPMOST, LWA_ALPHA,
+        EnumWindows, FindWindowW, GetAncestor, GetClassNameW, GetForegroundWindow,
+        GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextW,
+        GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetLayeredWindowAttributes,
+        SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, GA_ROOTOWNER,
+        GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV, HWND_NOTOPMOST, HWND_TOPMOST, LWA_ALPHA,
         SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-        SPI_GETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE,
-        SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINDOW_EX_STYLE,
-        WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+        SPI_GETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+        SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+        WINDOW_EX_STYLE, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+        WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
     };
 
     use super::{
         compute_augment_bar_geometry, compute_tab_scoreboard_layout_dip, AugmentOfferLayout,
-        OverlayCorner, TabScoreboardSide, Win32WindowAction, Win32WindowCommand, WindowRectInfo,
-        BENCH_SLOT_HEIGHT_FRAC, BENCH_SLOT_PITCH_FRAC, BENCH_SLOT_WIDTH_FRAC,
-        BENCH_STRIP_LEFT_FRAC, BENCH_STRIP_Y_FRAC, DIAGNOSTICS_HEIGHT_DIP, DIAGNOSTICS_WIDTH_DIP,
-        IN_GAME_HUD_COLLAPSED_HEIGHT_DIP, IN_GAME_HUD_HEIGHT_DIP, IN_GAME_HUD_WIDTH_DIP,
-        PICK_CARD_BADGE_HEIGHT_FRAC, PICK_CARD_GAP_FRAC, PICK_CARD_STRIP_Y_FRAC,
-        PICK_CARD_WIDTH_FRAC, SIDEBAR_WIDTH_DIP, TEAM_STRIP_RIGHT_FRAC,
+        InGameOverlayDiagSnapshot, OverlayCorner, TabScoreboardSide, Win32WindowAction,
+        Win32WindowCommand, WindowRectInfo, BENCH_SLOT_HEIGHT_FRAC, BENCH_SLOT_PITCH_FRAC,
+        BENCH_SLOT_WIDTH_FRAC, BENCH_STRIP_LEFT_FRAC, BENCH_STRIP_Y_FRAC, DIAGNOSTICS_HEIGHT_DIP,
+        DIAGNOSTICS_WIDTH_DIP, IN_GAME_HUD_COLLAPSED_HEIGHT_DIP, IN_GAME_HUD_HEIGHT_DIP,
+        IN_GAME_HUD_WIDTH_DIP, PICK_CARD_BADGE_HEIGHT_FRAC, PICK_CARD_GAP_FRAC,
+        PICK_CARD_STRIP_Y_FRAC, PICK_CARD_WIDTH_FRAC, SIDEBAR_WIDTH_DIP, TEAM_STRIP_RIGHT_FRAC,
     };
 
     const MIN_TARGET_WINDOW_DIM: i32 = 200;
@@ -512,30 +533,130 @@ mod imp {
         }
     }
 
-    /// Returns `true` when the active League in-game window (`RiotWindowClass`) or Hexrs HUD owns foreground focus.
+    unsafe fn window_matches_game_or_self(
+        hwnd: HWND,
+        game_pid: Option<u32>,
+        game_hwnd_raw: isize,
+        own_hwnd_raw: isize,
+        self_pid: u32,
+    ) -> bool {
+        if hwnd.0.is_null() {
+            return false;
+        }
+        let raw = hwnd.0 as isize;
+        if (game_hwnd_raw != 0 && raw == game_hwnd_raw)
+            || (own_hwnd_raw != 0 && raw == own_hwnd_raw)
+        {
+            return true;
+        }
+        let mut pid: u32 = 0;
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid != 0 && (Some(pid) == game_pid || pid == self_pid) {
+            return true;
+        }
+        read_window_class(hwnd) == "RiotWindowClass"
+    }
+
+    /// Returns `true` when the active League in-game window (`RiotWindowClass`) or any Hexrs HUD owns foreground focus.
     pub fn is_game_window_foreground(
         game_pid: Option<u32>,
         game_hwnd_raw: isize,
         own_hwnd_raw: isize,
     ) -> bool {
-        // SAFETY: Foreground window, PID, and class queries are read-only Win32 calls.
+        let self_pid = std::process::id();
+        // SAFETY: Foreground window, ancestor, PID, and class queries are read-only Win32 calls.
         unsafe {
             let fg = GetForegroundWindow();
-            if fg.0.is_null() {
-                return false;
-            }
-            let fg_raw = fg.0 as isize;
-            if (game_hwnd_raw != 0 && fg_raw == game_hwnd_raw)
-                || (own_hwnd_raw != 0 && fg_raw == own_hwnd_raw)
-            {
+            if window_matches_game_or_self(fg, game_pid, game_hwnd_raw, own_hwnd_raw, self_pid) {
                 return true;
             }
-            let mut fg_pid: u32 = 0;
-            let _ = GetWindowThreadProcessId(fg, Some(&mut fg_pid));
-            if fg_pid != 0 && Some(fg_pid) == game_pid {
-                return true;
+            if !fg.0.is_null() {
+                let root = GetAncestor(fg, GA_ROOTOWNER);
+                if root != fg
+                    && window_matches_game_or_self(
+                        root,
+                        game_pid,
+                        game_hwnd_raw,
+                        own_hwnd_raw,
+                        self_pid,
+                    )
+                {
+                    return true;
+                }
             }
-            read_window_class(fg) == "RiotWindowClass"
+            false
+        }
+    }
+
+    fn query_user_notification_state_label() -> &'static str {
+        // SAFETY: `SHQueryUserNotificationState` is a stateless read-only Shell API query.
+        match unsafe { SHQueryUserNotificationState() } {
+            Ok(state) if state == QUNS_RUNNING_D3D_FULL_SCREEN => "d3d_exclusive_fullscreen",
+            Ok(state) if state == QUNS_BUSY => "busy_fullscreen",
+            Ok(state) if state == QUNS_ACCEPTS_NOTIFICATIONS => "accepts_notifications",
+            Ok(state) if state == QUNS_NOT_PRESENT => "not_present",
+            Ok(state) if state == QUNS_PRESENTATION_MODE => "presentation",
+            Ok(state) if state == QUNS_QUIET_TIME => "quiet_time",
+            Ok(state) if state == QUNS_APP => "store_app",
+            Ok(_) => "other",
+            Err(_) => "query_failed",
+        }
+    }
+
+    /// Collects zero-PII Win32 window style, Z-order, foreground class, and fullscreen notification state.
+    pub fn inspect_in_game_overlay_diag(
+        own_hwnd_raw: isize,
+        game_hwnd_raw: isize,
+    ) -> InGameOverlayDiagSnapshot {
+        let quns = query_user_notification_state_label();
+        let behind_game = is_window_behind(own_hwnd_raw, game_hwnd_raw);
+
+        // SAFETY: All queried handles are inspected with read-only Win32 metadata functions.
+        unsafe {
+            let (own_visible, own_ex_style) = if own_hwnd_raw != 0 {
+                let own = HWND(own_hwnd_raw as *mut core::ffi::c_void);
+                (
+                    IsWindowVisible(own).as_bool(),
+                    GetWindowLongPtrW(own, GWL_EXSTYLE) as u32,
+                )
+            } else {
+                (false, 0)
+            };
+            let own_ex = WINDOW_EX_STYLE(own_ex_style);
+
+            let (game_style, game_ex_style) = if game_hwnd_raw != 0 {
+                let game = HWND(game_hwnd_raw as *mut core::ffi::c_void);
+                (
+                    GetWindowLongPtrW(game, GWL_STYLE) as u32,
+                    GetWindowLongPtrW(game, GWL_EXSTYLE) as u32,
+                )
+            } else {
+                (0, 0)
+            };
+            let game_ex = WINDOW_EX_STYLE(game_ex_style);
+
+            let fg = GetForegroundWindow();
+            let (fg_class, fg_pid) = if !fg.0.is_null() {
+                let mut pid: u32 = 0;
+                let _ = GetWindowThreadProcessId(fg, Some(&mut pid));
+                (read_window_class(fg), pid)
+            } else {
+                (String::new(), 0)
+            };
+
+            InGameOverlayDiagSnapshot {
+                quns,
+                own_visible,
+                own_ex_style,
+                own_uses_dcomp: own_ex.contains(WS_EX_NOREDIRECTIONBITMAP),
+                own_topmost: own_ex.contains(WS_EX_TOPMOST),
+                game_style,
+                game_ex_style,
+                game_topmost: game_ex.contains(WS_EX_TOPMOST),
+                fg_class,
+                fg_pid,
+                behind_game,
+            }
         }
     }
 
@@ -702,13 +823,23 @@ mod imp {
         state.best_rect
     }
 
-    /// Finds the active in-game League window via `RiotWindowClass`, PID fallback, or title match.
+    /// Finds the active in-game League window via `RiotWindowClass` (PID-matched first), PID fallback, or title match.
     pub fn find_league_game_window(pid: Option<u32>) -> Option<WindowRectInfo> {
-        // SAFETY: `FindWindowW` and `inspect_window_rect` only inspect top-level window handles.
+        let mut fallback_riot_class: Option<WindowRectInfo> = None;
+        // SAFETY: `FindWindowW`, `GetWindowThreadProcessId`, and `inspect_window_rect` only inspect top-level handles.
         unsafe {
             if let Ok(hwnd) = FindWindowW(w!("RiotWindowClass"), PCWSTR::null()) {
                 if let Some(info) = inspect_window_rect(hwnd, 640, 480) {
-                    return Some(info);
+                    if let Some(target_pid) = pid {
+                        let mut win_pid: u32 = 0;
+                        let _ = GetWindowThreadProcessId(hwnd, Some(&mut win_pid));
+                        if win_pid == target_pid {
+                            return Some(info);
+                        }
+                        fallback_riot_class = Some(info);
+                    } else {
+                        return Some(info);
+                    }
                 }
             }
         }
@@ -717,6 +848,10 @@ mod imp {
             if info.width() >= 640 && info.height() >= 480 {
                 return Some(info);
             }
+        }
+
+        if let Some(info) = fallback_riot_class {
+            return Some(info);
         }
 
         let mut state = EnumTitleState {
@@ -967,6 +1102,31 @@ mod imp {
         }
     }
 
+    /// Forces a Win10-safe `HWND_NOTOPMOST` -> `HWND_TOPMOST` bounce when `hwnd` is still behind `target_hwnd_raw`.
+    unsafe fn ensure_above_target_hwnd(hwnd: HWND, target_hwnd_raw: isize, surface: &'static str) {
+        if target_hwnd_raw == 0 || !is_window_behind(hwnd.0 as isize, target_hwnd_raw) {
+            return;
+        }
+        let _ = raise_window_topmost_hwnd(hwnd);
+        if is_window_behind(hwnd.0 as isize, target_hwnd_raw) {
+            let diag = inspect_in_game_overlay_diag(hwnd.0 as isize, target_hwnd_raw);
+            tracing::warn!(
+                surface,
+                quns = diag.quns,
+                own_visible = diag.own_visible,
+                own_ex_style = format_args!("{:#010x}", diag.own_ex_style),
+                own_uses_dcomp = diag.own_uses_dcomp,
+                own_topmost = diag.own_topmost,
+                game_style = format_args!("{:#010x}", diag.game_style),
+                game_ex_style = format_args!("{:#010x}", diag.game_ex_style),
+                game_topmost = diag.game_topmost,
+                fg_class = %diag.fg_class,
+                fg_pid = diag.fg_pid,
+                "overlay remained behind League window immediately after HWND_TOPMOST bounce (possible UIPI admin mismatch or exclusive fullscreen)"
+            );
+        }
+    }
+
     /// Anchors one click-through hold-Tab scoreboard side panel adjacent to the native Tab board.
     fn set_tab_scoreboard_side_overlay_hwnd(
         hwnd: HWND,
@@ -1015,11 +1175,12 @@ mod imp {
                 y,
                 width_px,
                 height_px,
-                SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
             )
             .context("SetWindowPos(tab scoreboard side overlay) failed")?;
 
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            ensure_above_target_hwnd(hwnd, target.hwnd_raw, "tab_scoreboard");
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
 
@@ -1051,11 +1212,12 @@ mod imp {
                 target.top,
                 w,
                 h,
-                SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
             )
             .context("SetWindowPos(loading screen overlay) failed")?;
 
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            ensure_above_target_hwnd(hwnd, target.hwnd_raw, "loading_overlay");
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
 
@@ -1116,11 +1278,12 @@ mod imp {
                 y,
                 width_px,
                 height_px,
-                SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
             )
             .context("SetWindowPos(in-game corner HUD) failed")?;
 
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            ensure_above_target_hwnd(hwnd, target.hwnd_raw, "corner_hud");
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
 
@@ -1156,11 +1319,12 @@ mod imp {
                 geom.y,
                 geom.width_px,
                 geom.height_px,
-                SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
             )
             .context("SetWindowPos(in-game augment bar) failed")?;
 
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            ensure_above_target_hwnd(hwnd, target.hwnd_raw, "augment_bar");
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
 
@@ -1458,10 +1622,20 @@ mod imp {
         Ok(())
     }
 
-    /// Re-asserts `HWND_TOPMOST` Z-order without moving, resizing, redrawing, or stealing focus.
+    /// Re-asserts `HWND_TOPMOST` Z-order via a `HWND_NOTOPMOST` -> `HWND_TOPMOST` bounce
+    /// without moving, resizing, redrawing, or stealing focus.
     fn raise_window_topmost_hwnd(hwnd: HWND) -> Result<()> {
         // SAFETY: `hwnd` belongs to an active Hexrs overlay window on the UI thread.
         unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_NOTOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
             SetWindowPos(
                 hwnd,
                 Some(HWND_TOPMOST),
@@ -1469,7 +1643,7 @@ mod imp {
                 0,
                 0,
                 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
             )
             .context("SetWindowPos(raise topmost) failed")?;
         }
@@ -1630,7 +1804,7 @@ mod imp {
     use anyhow::Result;
     use gpui::Window;
 
-    use super::{Win32WindowCommand, WindowRectInfo};
+    use super::{InGameOverlayDiagSnapshot, Win32WindowCommand, WindowRectInfo};
 
     /// Non-Windows stub for `window_hwnd_raw`.
     pub fn window_hwnd_raw(_window: &Window) -> Result<isize> {
@@ -1692,6 +1866,17 @@ mod imp {
     /// Non-Windows stub for `is_window_behind`.
     pub fn is_window_behind(_overlay_hwnd_raw: isize, _target_hwnd_raw: isize) -> bool {
         false
+    }
+
+    /// Non-Windows stub for `inspect_in_game_overlay_diag`.
+    pub fn inspect_in_game_overlay_diag(
+        _own_hwnd_raw: isize,
+        _game_hwnd_raw: isize,
+    ) -> InGameOverlayDiagSnapshot {
+        InGameOverlayDiagSnapshot {
+            quns: "non_windows",
+            ..Default::default()
+        }
     }
 
     /// Non-Windows stub for `is_tab_scoreboard_hotkey_pressed`.
@@ -1771,9 +1956,9 @@ mod imp {
 pub use imp::{
     apply_window_command, copy_text_to_clipboard, default_preview_game_rect,
     default_preview_lobby_rect, find_league_game_window, find_league_lobby_window,
-    is_game_window_foreground, is_lobby_window_foreground, is_tab_scoreboard_hotkey_pressed,
-    is_window_behind, open_data_directory, open_log_file, open_url,
-    open_windows_language_settings, relaunch_as_administrator, window_hwnd_raw,
+    inspect_in_game_overlay_diag, is_game_window_foreground, is_lobby_window_foreground,
+    is_tab_scoreboard_hotkey_pressed, is_window_behind, open_data_directory, open_log_file,
+    open_url, open_windows_language_settings, relaunch_as_administrator, window_hwnd_raw,
     window_scale_for_hwnd,
 };
 

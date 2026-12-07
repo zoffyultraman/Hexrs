@@ -2517,28 +2517,71 @@ impl HexrsApp {
                 );
                 if self.last_overlay_sync != Some(state) {
                     self.last_overlay_sync = Some(state);
-                    if augment_slot_count > 0 {
-                        if visible && target_rect.is_some() {
-                            info!(
-                                augment_slot_count,
-                                visible,
-                                overlay_visible = self.overlay_visible,
-                                game_focused = self.game_focused,
-                                has_target_rect = target_rect.is_some(),
-                                is_preview,
-                                "syncing in-game augment bar window"
-                            );
-                        } else {
-                            warn!(
-                                augment_slot_count,
-                                visible,
-                                overlay_visible = self.overlay_visible,
-                                game_focused = self.game_focused,
-                                has_target_rect = target_rect.is_some(),
-                                is_preview,
-                                "in-game augment bar not shown during window sync"
-                            );
-                        }
+                    let surface = if augment_slot_count > 0 {
+                        "augment_bar"
+                    } else {
+                        "corner_hud"
+                    };
+                    let game_hwnd_raw = detected_rect.map(|r| r.hwnd_raw).unwrap_or(0);
+                    let diag = win32::inspect_in_game_overlay_diag(hwnd_raw, game_hwnd_raw);
+                    let core_diag = self.core_handle.diagnostics();
+                    if diag.quns == "d3d_exclusive_fullscreen" {
+                        warn!(
+                            surface,
+                            visible,
+                            overlay_visible = self.overlay_visible,
+                            game_focused = self.game_focused,
+                            suppress_corner_for_loading,
+                            has_target_rect = target_rect.is_some(),
+                            is_elevated = core_diag.is_elevated,
+                            quns = diag.quns,
+                            fg_class = %diag.fg_class,
+                            fg_pid = diag.fg_pid,
+                            game_pid = ?core_diag.game_pid,
+                            own_ex_style = format_args!("{:#010x}", diag.own_ex_style),
+                            game_style = format_args!("{:#010x}", diag.game_style),
+                            game_ex_style = format_args!("{:#010x}", diag.game_ex_style),
+                            behind_game = diag.behind_game,
+                            "exclusive D3D fullscreen detected; Windows DWM hides desktop overlays until League switches to Borderless"
+                        );
+                    } else if visible && target_rect.is_some() {
+                        info!(
+                            surface,
+                            augment_slot_count,
+                            visible,
+                            overlay_visible = self.overlay_visible,
+                            game_focused = self.game_focused,
+                            suppress_corner_for_loading,
+                            is_elevated = core_diag.is_elevated,
+                            quns = diag.quns,
+                            fg_class = %diag.fg_class,
+                            fg_pid = diag.fg_pid,
+                            game_pid = ?core_diag.game_pid,
+                            own_uses_dcomp = diag.own_uses_dcomp,
+                            own_ex_style = format_args!("{:#010x}", diag.own_ex_style),
+                            game_style = format_args!("{:#010x}", diag.game_style),
+                            game_ex_style = format_args!("{:#010x}", diag.game_ex_style),
+                            behind_game = diag.behind_game,
+                            is_preview,
+                            "syncing in-game overlay window"
+                        );
+                    } else {
+                        info!(
+                            surface,
+                            augment_slot_count,
+                            visible,
+                            overlay_visible = self.overlay_visible,
+                            game_focused = self.game_focused,
+                            suppress_corner_for_loading,
+                            has_detected_rect = detected_rect.is_some(),
+                            is_elevated = core_diag.is_elevated,
+                            quns = diag.quns,
+                            fg_class = %diag.fg_class,
+                            fg_pid = diag.fg_pid,
+                            game_pid = ?core_diag.game_pid,
+                            is_preview,
+                            "in-game overlay hidden during window sync"
+                        );
                     }
                     let action = if augment_slot_count > 0 {
                         Win32WindowAction::InGameAugmentBar {
