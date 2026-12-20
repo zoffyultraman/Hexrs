@@ -147,7 +147,7 @@ Hexrs 围绕 **“不干扰操作、平时零开销、信息一眼即懂”** �
 > * **游戏显示模式**：局内请设为**无边框窗口化**（确保海克斯选卡评分条与 `Tab` 战绩面板正常置顶且不挡点击）。
 > * **中文 OCR 组件**：局内海克斯选牌、加载排卡和 `Tab` 行序校准依赖系统自带的 **Windows 简体中文 OCR 组件**（标准简体中文 Windows 默认自带；精简版 / LTSC / 英文系统若缺失，客户端会在托盘与诊断面板主动提示修复方法）。
 
-1. 前往仓库 [Releases](https://github.com/zoffyultraman/Hexrs/releases) 页面下载最新正式版压缩包（如 `Hexrs-v0.0.4-windows-x86_64.zip`）。
+1. **首次安装**：前往仓库 [Releases](https://github.com/zoffyultraman/Hexrs/releases) 页面下载最新正式版压缩包（如 `Hexrs-v0.0.5-windows-x86_64.zip`）；后续版本可直接在托盘菜单、选人侧边栏或诊断面板点击**一键热更新**自动下载 `Hexrs.exe.zst`、校验 `SHA256SUMS.txt` 并原地替换重启。
 2. 解压后得到自带完整根目录的便携文件夹 `Hexrs/`：
    ```text
    Hexrs/
