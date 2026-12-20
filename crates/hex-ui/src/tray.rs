@@ -18,7 +18,7 @@ pub enum TrayAction {
     ToggleDiagnostics,
     OpenDiagnostics,
     CheckAppUpdate,
-    OpenReleasePage,
+    ActivateAppUpdate,
     CheckDataUpdate,
     ToggleTelemetry,
     OpenDataDir,
@@ -193,7 +193,7 @@ impl TrayController {
         while let Ok(event) = MenuEvent::receiver().try_recv() {
             let id = event.id;
             if id == self.version_item_id {
-                actions.push(TrayAction::OpenReleasePage);
+                actions.push(TrayAction::ActivateAppUpdate);
             } else if id == self.ocr_status_item_id || id == self.window_mode_status_item_id {
                 actions.push(TrayAction::OpenDiagnostics);
             } else if id == self.toggle_overlay_id {
@@ -239,7 +239,7 @@ impl TrayController {
         let _ = self.tray_icon.set_tooltip(Some(tooltip.as_str()));
     }
 
-    /// Updates the version line text and whether clicking it opens the release page.
+    /// Updates the version line text and whether clicking it triggers self-update or opens the release page.
     pub fn update_app_version_status(&self, label: &str, clickable: bool) {
         self.version_item.set_text(label);
         self.version_item.set_enabled(clickable);

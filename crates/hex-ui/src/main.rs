@@ -67,6 +67,7 @@ fn init_tracing() {
 
 fn main() {
     init_tracing();
+    hex_data::cleanup_stale_self_update_files();
 
     let (event_rx, core_handle) = match hex_core::spawn_core_service() {
         Ok(pair) => pair,

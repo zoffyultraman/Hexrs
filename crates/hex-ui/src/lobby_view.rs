@@ -7,7 +7,7 @@ use hex_data::{
     SynergyRecommendation, TeamDiagnosis, TeamRecommendations,
 };
 
-use crate::app::{AppUpdateUiState, HexrsApp, APP_VERSION};
+use crate::app::{AppUpdateUiState, HexrsApp, SelfUpdateUiStage, APP_VERSION};
 use crate::components::{self, TierBadgeSize};
 use crate::theme;
 
@@ -249,7 +249,71 @@ fn render_header(
     let phase_label = champ_select
         .map(|s| format_phase(&s.phase))
         .unwrap_or("等待对局");
-    let has_update = matches!(app_update_state, AppUpdateUiState::UpdateAvailable { .. });
+
+    #[derive(Clone, Copy)]
+    enum UpdatePillAction {
+        SelfUpdate,
+        OpenRelease,
+        OpenDiagnostics,
+    }
+
+    let update_pill = match app_update_state {
+        AppUpdateUiState::UpdateAvailable {
+            exe_zst_url: Some(_),
+            ..
+        } => Some((
+            "一键更新".to_owned(),
+            theme::gold(),
+            theme::gold_dim(),
+            theme::border_gold(),
+            UpdatePillAction::SelfUpdate,
+        )),
+        AppUpdateUiState::UpdateAvailable {
+            exe_zst_url: None, ..
+        } => Some((
+            "新版本 ↗".to_owned(),
+            theme::gold(),
+            theme::gold_dim(),
+            theme::border_gold(),
+            UpdatePillAction::OpenRelease,
+        )),
+        AppUpdateUiState::SelfUpdating { stage, .. } => {
+            let label = match stage {
+                SelfUpdateUiStage::FetchingChecksums | SelfUpdateUiStage::Verifying => {
+                    "校验中…".to_owned()
+                }
+                SelfUpdateUiStage::Downloading {
+                    downloaded_bytes,
+                    total_bytes,
+                } => match total_bytes {
+                    Some(total) if *total > 0 => {
+                        let pct = downloaded_bytes.saturating_mul(100) / *total;
+                        format!("更新 {}%", pct.min(100))
+                    }
+                    _ => format!("更新 {:.1}M", *downloaded_bytes as f64 / (1024.0 * 1024.0)),
+                },
+                SelfUpdateUiStage::Applying => "替换中…".to_owned(),
+                SelfUpdateUiStage::Relaunching => "重启中…".to_owned(),
+            };
+            Some((
+                label,
+                theme::cyan(),
+                theme::cyan_dim(),
+                theme::border_cyan(),
+                UpdatePillAction::OpenDiagnostics,
+            ))
+        }
+        AppUpdateUiState::ApplyFailed { .. } => Some((
+            "更新失败".to_owned(),
+            theme::warning_text(),
+            theme::warning_bg(),
+            theme::warning_border(),
+            UpdatePillAction::OpenDiagnostics,
+        )),
+        AppUpdateUiState::Checking
+        | AppUpdateUiState::UpToDate { .. }
+        | AppUpdateUiState::Failed(_) => None,
+    };
 
     div()
         .px_3()
@@ -298,7 +362,7 @@ fn render_header(
                 .flex()
                 .items_center()
                 .gap_1()
-                .when(has_update, |row| {
+                .when_some(update_pill, |row, (label, text_col, bg_col, border_col, action)| {
                     row.child(
                         div()
                             .id("lobby-app-update-pill")
@@ -306,16 +370,18 @@ fn render_header(
                             .px(px(5.0))
                             .py(px(1.0))
                             .rounded(px(3.0))
-                            .bg(theme::gold_dim())
+                            .bg(bg_col)
                             .border_1()
-                            .border_color(theme::border_gold())
+                            .border_color(border_col)
                             .hover(|s| s.bg(theme::bg_highlight()))
                             .text_size(px(10.0))
                             .font_weight(FontWeight::BOLD)
-                            .text_color(theme::gold())
-                            .child("新版本 ↗")
-                            .on_click(cx.listener(|this, _event, _window, _cx| {
-                                this.open_app_release_page();
+                            .text_color(text_col)
+                            .child(label)
+                            .on_click(cx.listener(move |this, _event, _window, cx| match action {
+                                UpdatePillAction::SelfUpdate => this.trigger_app_self_update(cx),
+                                UpdatePillAction::OpenRelease => this.open_app_release_page(),
+                                UpdatePillAction::OpenDiagnostics => this.open_diagnostics(cx),
                             })),
                     )
                 })

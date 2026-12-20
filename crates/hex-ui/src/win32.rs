@@ -1730,6 +1730,23 @@ mod imp {
         Ok(())
     }
 
+    /// Launches the newly replaced `Hexrs.exe` as an independent process in its own directory.
+    ///
+    /// Preserves the current elevation level (including Administrator) without triggering a new UAC prompt.
+    pub fn relaunch_current_executable(exe_path: &Path) -> Result<()> {
+        let mut cmd = Command::new(exe_path);
+        if let Some(dir) = exe_path.parent() {
+            cmd.current_dir(dir);
+        }
+        cmd.spawn().with_context(|| {
+            format!(
+                "failed to relaunch updated executable {}",
+                exe_path.display()
+            )
+        })?;
+        Ok(())
+    }
+
     /// Opens an `https://` URL in the user's default web browser via `ShellExecuteW`.
     pub fn open_url(url: &str) -> Result<()> {
         let trimmed = url.trim();
@@ -1944,6 +1961,15 @@ mod imp {
         anyhow::bail!("仅支持 Windows UAC 提权")
     }
 
+    /// Non-Windows stub for `relaunch_current_executable`.
+    pub fn relaunch_current_executable(exe_path: &Path) -> Result<()> {
+        tracing::warn!(
+            exe = %exe_path.display(),
+            "relaunch_current_executable requested on non-Windows"
+        );
+        anyhow::bail!("仅支持 Windows 客户端原地重启")
+    }
+
     /// Non-Windows stub for `open_url`.
     pub fn open_url(url: &str) -> Result<()> {
         let trimmed = url.trim();
@@ -1972,7 +1998,8 @@ pub use imp::{
     default_preview_lobby_rect, find_league_game_window, find_league_lobby_window,
     inspect_in_game_overlay_diag, is_game_window_foreground, is_lobby_window_foreground,
     is_tab_scoreboard_hotkey_pressed, is_window_behind, open_data_directory, open_log_file,
-    open_url, open_windows_language_settings, relaunch_as_administrator, window_hwnd_raw,
+    open_url, open_windows_language_settings, relaunch_as_administrator,
+    relaunch_current_executable, window_hwnd_raw,
     window_scale_for_hwnd,
 };
 

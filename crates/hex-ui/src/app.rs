@@ -16,10 +16,11 @@ use hex_core::{
 };
 use hex_data::{
     evaluate_economy_reminder, now_unix_secs, spawn_app_update_check, spawn_background_update,
-    AppUpdateConfig, AppUpdateOutcome, AugmentEvaluation, BenchHighlight, BuildItemInfo,
-    DynamicBuildPlan, EconomyReminder, EogReporter, HeroPreview, HeroStats, IconCache, MetaEngine,
-    PersonalHistoryModeFilter, PersonalHistoryStore, PersonalMatchRecord, PersonalReviewSummary,
-    TeamRecommendations, UpdateOutcome, UpdaterConfig, UserPreferences, DEFAULT_RELEASES_PAGE_URL,
+    spawn_self_update, AppUpdateConfig, AppUpdateOutcome, AugmentEvaluation, BenchHighlight,
+    BuildItemInfo, DynamicBuildPlan, EconomyReminder, EogReporter, HeroPreview, HeroStats,
+    IconCache, MetaEngine, PersonalHistoryModeFilter, PersonalHistoryStore, PersonalMatchRecord,
+    PersonalReviewSummary, SelfUpdateProgress, SelfUpdateRequest, TeamRecommendations,
+    UpdateOutcome, UpdaterConfig, UserPreferences, DEFAULT_RELEASES_PAGE_URL,
 };
 use hex_vision::{
     spawn_ocr_environment_probe, LoadingAlignmentTargets, LoadingSlotTarget, OcrEnvironmentStatus,
@@ -76,7 +77,20 @@ struct LastMatchLiveFallback {
     augments: Vec<i32>,
 }
 
-/// UI-facing client application release check status.
+/// Active stage of an in-app `Hexrs.exe` self-update.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SelfUpdateUiStage {
+    FetchingChecksums,
+    Downloading {
+        downloaded_bytes: u64,
+        total_bytes: Option<u64>,
+    },
+    Verifying,
+    Applying,
+    Relaunching,
+}
+
+/// UI-facing client application release check and self-update status.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppUpdateUiState {
     Checking,
@@ -88,7 +102,27 @@ pub enum AppUpdateUiState {
         latest_version: String,
         release_url: String,
         download_url: Option<String>,
+        exe_zst_url: Option<String>,
+        sha256_url: Option<String>,
         is_prerelease: bool,
+    },
+    SelfUpdating {
+        latest_version: String,
+        release_url: String,
+        download_url: Option<String>,
+        exe_zst_url: String,
+        sha256_url: Option<String>,
+        is_prerelease: bool,
+        stage: SelfUpdateUiStage,
+    },
+    ApplyFailed {
+        latest_version: String,
+        release_url: String,
+        download_url: Option<String>,
+        exe_zst_url: Option<String>,
+        sha256_url: Option<String>,
+        is_prerelease: bool,
+        reason: String,
     },
     Failed(String),
 }
@@ -156,6 +190,9 @@ pub struct HexrsApp {
     app_update_tx: crossbeam_channel::Sender<anyhow::Result<AppUpdateOutcome>>,
     app_update_rx: Receiver<anyhow::Result<AppUpdateOutcome>>,
     app_update_in_flight: bool,
+    self_update_tx: Sender<SelfUpdateProgress>,
+    self_update_rx: Receiver<SelfUpdateProgress>,
+    self_update_in_flight: bool,
     pub(crate) ocr_status: Option<OcrEnvironmentStatus>,
     ocr_probe_tx: Sender<OcrEnvironmentStatus>,
     ocr_probe_rx: Receiver<OcrEnvironmentStatus>,
@@ -257,6 +294,7 @@ impl HexrsApp {
         spawn_background_update(updater_config.clone(), update_tx.clone());
         let app_update_config = AppUpdateConfig::from_env();
         let (app_update_tx, app_update_rx) = unbounded::<anyhow::Result<AppUpdateOutcome>>();
+        let (self_update_tx, self_update_rx) = unbounded::<SelfUpdateProgress>();
         spawn_app_update_check(
             app_update_config.clone(),
             APP_VERSION.to_owned(),
@@ -355,6 +393,9 @@ impl HexrsApp {
             app_update_tx,
             app_update_rx,
             app_update_in_flight: true,
+            self_update_tx,
+            self_update_rx,
+            self_update_in_flight: false,
             ocr_status: None,
             ocr_probe_tx,
             ocr_probe_rx,
@@ -469,30 +510,41 @@ impl HexrsApp {
 
         while let Ok(outcome) = self.app_update_rx.try_recv() {
             self.app_update_in_flight = false;
+            if self.self_update_in_flight {
+                continue;
+            }
             match outcome {
                 Ok(AppUpdateOutcome::UpdateAvailable {
                     latest_version,
                     release_url,
                     download_url,
+                    exe_zst_url,
+                    sha256_url,
                     is_prerelease,
                     ..
                 }) => {
+                    let has_self_update = exe_zst_url.is_some();
                     info!(
                         current_version = APP_VERSION,
                         %latest_version,
                         is_prerelease,
+                        has_self_update,
                         "newer Hexrs client release available"
                     );
                     if let Some(ref tray_ctrl) = self.tray {
-                        tray_ctrl.update_app_version_status(
-                            &format!("发现新版本: {latest_version} (点击下载)"),
-                            true,
-                        );
+                        let tray_label = if has_self_update {
+                            format!("发现新版本: {latest_version} (点击一键更新)")
+                        } else {
+                            format!("发现新版本: {latest_version} (点击下载)")
+                        };
+                        tray_ctrl.update_app_version_status(&tray_label, true);
                     }
                     self.app_update_state = AppUpdateUiState::UpdateAvailable {
                         latest_version,
                         release_url,
                         download_url,
+                        exe_zst_url,
+                        sha256_url,
                         is_prerelease,
                     };
                     dirty = true;
@@ -525,6 +577,108 @@ impl HexrsApp {
                         tray_ctrl.update_app_version_status(&format!("版本: {APP_VERSION}"), false);
                     }
                     self.app_update_state = AppUpdateUiState::Failed(err.to_string());
+                    dirty = true;
+                }
+            }
+        }
+
+        while let Ok(progress) = self.self_update_rx.try_recv() {
+            match progress {
+                SelfUpdateProgress::FetchingChecksums => {
+                    if let AppUpdateUiState::SelfUpdating { ref mut stage, .. } =
+                        self.app_update_state
+                    {
+                        *stage = SelfUpdateUiStage::FetchingChecksums;
+                    }
+                    if let Some(ref tray_ctrl) = self.tray {
+                        tray_ctrl.update_app_version_status("更新中: 获取校验信息…", false);
+                    }
+                    dirty = true;
+                }
+                SelfUpdateProgress::Downloading {
+                    downloaded_bytes,
+                    total_bytes,
+                } => {
+                    if let AppUpdateUiState::SelfUpdating { ref mut stage, .. } =
+                        self.app_update_state
+                    {
+                        *stage = SelfUpdateUiStage::Downloading {
+                            downloaded_bytes,
+                            total_bytes,
+                        };
+                    }
+                    if let Some(ref tray_ctrl) = self.tray {
+                        let dl_mb = downloaded_bytes as f64 / (1024.0 * 1024.0);
+                        let label = match total_bytes {
+                            Some(total) if total > 0 => {
+                                let pct = (downloaded_bytes.saturating_mul(100) / total).min(100);
+                                let total_mb = total as f64 / (1024.0 * 1024.0);
+                                format!("更新下载中: {pct}% ({dl_mb:.1}/{total_mb:.1} MB)")
+                            }
+                            _ => format!("更新下载中: {dl_mb:.1} MB…"),
+                        };
+                        tray_ctrl.update_app_version_status(&label, false);
+                    }
+                    dirty = true;
+                }
+                SelfUpdateProgress::Verifying => {
+                    if let AppUpdateUiState::SelfUpdating { ref mut stage, .. } =
+                        self.app_update_state
+                    {
+                        *stage = SelfUpdateUiStage::Verifying;
+                    }
+                    if let Some(ref tray_ctrl) = self.tray {
+                        tray_ctrl.update_app_version_status("更新中: 校验 SHA-256 与解压…", false);
+                    }
+                    dirty = true;
+                }
+                SelfUpdateProgress::Applying => {
+                    if let AppUpdateUiState::SelfUpdating { ref mut stage, .. } =
+                        self.app_update_state
+                    {
+                        *stage = SelfUpdateUiStage::Applying;
+                    }
+                    if let Some(ref tray_ctrl) = self.tray {
+                        tray_ctrl.update_app_version_status("更新中: 正在替换主程序…", false);
+                    }
+                    dirty = true;
+                }
+                SelfUpdateProgress::ReadyToRelaunch { exe_path } => {
+                    self.self_update_in_flight = false;
+                    if let AppUpdateUiState::SelfUpdating { ref mut stage, .. } =
+                        self.app_update_state
+                    {
+                        *stage = SelfUpdateUiStage::Relaunching;
+                    }
+                    info!(
+                        exe = %exe_path.display(),
+                        "in-app self-update succeeded; shutting down services and relaunching"
+                    );
+                    self.vision.shutdown();
+                    self.core_handle.shutdown();
+                    self.tray = None;
+                    match win32::relaunch_current_executable(&exe_path) {
+                        Ok(()) => {
+                            cx.quit();
+                            return None;
+                        }
+                        Err(err) => {
+                            warn!(
+                                error = %err,
+                                exe = %exe_path.display(),
+                                "replaced Hexrs.exe successfully, but failed to relaunch automatically"
+                            );
+                            let reason = format!(
+                                "新版本已替换完成，但自动重启失败（{err}），请手动重新启动 Hexrs.exe"
+                            );
+                            self.transition_self_update_failed(reason);
+                            dirty = true;
+                        }
+                    }
+                }
+                SelfUpdateProgress::Failed(reason) => {
+                    self.self_update_in_flight = false;
+                    self.transition_self_update_failed(reason);
                     dirty = true;
                 }
             }
@@ -660,9 +814,26 @@ impl HexrsApp {
                         self.trigger_app_update_check(cx);
                         dirty = true;
                     }
-                    TrayAction::OpenReleasePage => {
-                        self.open_app_release_page();
-                    }
+                    TrayAction::ActivateAppUpdate => match &self.app_update_state {
+                        AppUpdateUiState::UpdateAvailable {
+                            exe_zst_url: Some(_),
+                            ..
+                        } => {
+                            if self.mode == AppMode::Dormant && !self.diagnostics_open {
+                                self.open_diagnostics(cx);
+                            }
+                            self.trigger_app_self_update(cx);
+                            dirty = true;
+                        }
+                        AppUpdateUiState::ApplyFailed { .. }
+                        | AppUpdateUiState::SelfUpdating { .. } => {
+                            self.open_diagnostics(cx);
+                            dirty = true;
+                        }
+                        _ => {
+                            self.open_app_release_page();
+                        }
+                    },
                     TrayAction::CheckDataUpdate => {
                         if !self.update_in_flight {
                             self.update_in_flight = true;
@@ -1191,7 +1362,7 @@ impl HexrsApp {
 
     /// Triggers a non-blocking GitHub Releases check for a newer Hexrs client build.
     pub fn trigger_app_update_check(&mut self, cx: &mut Context<Self>) {
-        if self.app_update_in_flight {
+        if self.app_update_in_flight || self.self_update_in_flight {
             return;
         }
         self.app_update_in_flight = true;
@@ -1209,6 +1380,166 @@ impl HexrsApp {
             "manual app version update check started"
         );
         cx.notify();
+    }
+
+    /// Starts an in-app download, SHA-256 verification, and atomic `Hexrs.exe` replacement.
+    ///
+    /// Falls back to opening the GitHub Release page in the default browser if the target release
+    /// does not include a standalone `Hexrs.exe.zst` asset.
+    pub fn trigger_app_self_update(&mut self, cx: &mut Context<Self>) {
+        if self.self_update_in_flight {
+            return;
+        }
+        let target = match self.app_update_state.clone() {
+            AppUpdateUiState::UpdateAvailable {
+                latest_version,
+                release_url,
+                download_url,
+                exe_zst_url,
+                sha256_url,
+                is_prerelease,
+            }
+            | AppUpdateUiState::ApplyFailed {
+                latest_version,
+                release_url,
+                download_url,
+                exe_zst_url,
+                sha256_url,
+                is_prerelease,
+                ..
+            } => (
+                latest_version,
+                release_url,
+                download_url,
+                exe_zst_url,
+                sha256_url,
+                is_prerelease,
+            ),
+            _ => {
+                self.open_app_release_page();
+                return;
+            }
+        };
+
+        let (latest_version, release_url, download_url, exe_zst_url, sha256_url, is_prerelease) =
+            target;
+        let Some(exe_zst_url) = exe_zst_url else {
+            self.open_app_release_page();
+            return;
+        };
+
+        let initial_stage = if sha256_url.is_some() {
+            SelfUpdateUiStage::FetchingChecksums
+        } else {
+            SelfUpdateUiStage::Downloading {
+                downloaded_bytes: 0,
+                total_bytes: None,
+            }
+        };
+
+        self.self_update_in_flight = true;
+        self.app_update_state = AppUpdateUiState::SelfUpdating {
+            latest_version: latest_version.clone(),
+            release_url,
+            download_url,
+            exe_zst_url: exe_zst_url.clone(),
+            sha256_url: sha256_url.clone(),
+            is_prerelease,
+            stage: initial_stage,
+        };
+        if let Some(ref tray_ctrl) = self.tray {
+            tray_ctrl.update_app_version_status(
+                &format!("更新中: 正在获取 {latest_version}…"),
+                false,
+            );
+        }
+        info!(
+            current_version = APP_VERSION,
+            target_version = %latest_version,
+            "starting in-app Hexrs.exe self-update"
+        );
+        spawn_self_update(
+            SelfUpdateRequest {
+                target_version: latest_version,
+                exe_zst_url,
+                sha256_url,
+                current_version: APP_VERSION.to_owned(),
+                mirror_prefix: self.app_update_config.mirror_prefix.clone(),
+                download_timeout_secs: 180,
+            },
+            self.self_update_tx.clone(),
+        );
+        cx.notify();
+    }
+
+    fn transition_self_update_failed(&mut self, reason: String) {
+        let prev = std::mem::replace(&mut self.app_update_state, AppUpdateUiState::Checking);
+        match prev {
+            AppUpdateUiState::SelfUpdating {
+                latest_version,
+                release_url,
+                download_url,
+                exe_zst_url,
+                sha256_url,
+                is_prerelease,
+                ..
+            } => {
+                if let Some(ref tray_ctrl) = self.tray {
+                    tray_ctrl.update_app_version_status(
+                        &format!("更新 {latest_version} 失败 (点击查看/重试)"),
+                        true,
+                    );
+                }
+                self.app_update_state = AppUpdateUiState::ApplyFailed {
+                    latest_version,
+                    release_url,
+                    download_url,
+                    exe_zst_url: Some(exe_zst_url),
+                    sha256_url,
+                    is_prerelease,
+                    reason,
+                };
+            }
+            AppUpdateUiState::UpdateAvailable {
+                latest_version,
+                release_url,
+                download_url,
+                exe_zst_url,
+                sha256_url,
+                is_prerelease,
+            }
+            | AppUpdateUiState::ApplyFailed {
+                latest_version,
+                release_url,
+                download_url,
+                exe_zst_url,
+                sha256_url,
+                is_prerelease,
+                ..
+            } => {
+                if let Some(ref tray_ctrl) = self.tray {
+                    tray_ctrl.update_app_version_status(
+                        &format!("更新 {latest_version} 失败 (点击查看/重试)"),
+                        true,
+                    );
+                }
+                self.app_update_state = AppUpdateUiState::ApplyFailed {
+                    latest_version,
+                    release_url,
+                    download_url,
+                    exe_zst_url,
+                    sha256_url,
+                    is_prerelease,
+                    reason,
+                };
+            }
+            _ => {
+                if let Some(ref tray_ctrl) = self.tray {
+                    tray_ctrl.update_app_version_status(&format!("版本: {APP_VERSION}"), false);
+                }
+                self.app_update_state = AppUpdateUiState::Failed(reason);
+            }
+        }
     }
 
     /// Opens the latest GitHub Release page (or fallback releases page) in the default browser.
@@ -3271,8 +3602,26 @@ fn render_diagnostics_panel(app: &HexrsApp, cx: &mut Context<HexrsApp>) -> Div {
         ),
     };
 
-    let (app_update_label, app_update_color, has_app_update) = match &app.app_update_state {
-        AppUpdateUiState::Checking => ("检查中…".to_owned(), theme::text_muted(), false),
+    let (
+        app_update_label,
+        app_update_color,
+        has_app_update,
+        can_self_update,
+        is_self_updating,
+        self_update_btn_label,
+        self_update_progress_ratio,
+        self_update_error,
+    ) = match &app.app_update_state {
+        AppUpdateUiState::Checking => (
+            "检查中…".to_owned(),
+            theme::text_muted(),
+            false,
+            false,
+            false,
+            String::new(),
+            None,
+            None,
+        ),
         AppUpdateUiState::UpToDate { latest_version, .. } => (
             if latest_version.is_empty() {
                 "已是最新版本".to_owned()
@@ -3281,20 +3630,104 @@ fn render_diagnostics_panel(app: &HexrsApp, cx: &mut Context<HexrsApp>) -> Div {
             },
             theme::cyan(),
             false,
+            false,
+            false,
+            String::new(),
+            None,
+            None,
         ),
         AppUpdateUiState::UpdateAvailable {
             latest_version,
+            exe_zst_url,
             is_prerelease,
             ..
-        } => (
-            if *is_prerelease {
+        } => {
+            let can_auto = exe_zst_url.is_some();
+            let label = if *is_prerelease {
                 format!("发现新版本 {latest_version} (预发布)")
             } else {
                 format!("发现新版本 {latest_version}")
-            },
-            theme::gold(),
-            true,
-        ),
+            };
+            let btn = if can_auto {
+                format!("一键热更新并重启 ({latest_version})")
+            } else {
+                String::new()
+            };
+            (label, theme::gold(), true, can_auto, false, btn, None, None)
+        }
+        AppUpdateUiState::SelfUpdating {
+            latest_version,
+            stage,
+            ..
+        } => {
+            let (label, ratio) = match stage {
+                SelfUpdateUiStage::FetchingChecksums => {
+                    (format!("更新 {latest_version} · 获取校验文件中…"), 0.05_f32)
+                }
+                SelfUpdateUiStage::Downloading {
+                    downloaded_bytes,
+                    total_bytes,
+                } => {
+                    let dl_mb = *downloaded_bytes as f64 / (1024.0 * 1024.0);
+                    match total_bytes {
+                        Some(total) if *total > 0 => {
+                            let frac = (*downloaded_bytes as f32 / *total as f32).clamp(0.0, 1.0);
+                            let pct = (frac * 100.0).round() as u32;
+                            let total_mb = *total as f64 / (1024.0 * 1024.0);
+                            (
+                                format!("下载 {latest_version} · {pct}% ({dl_mb:.1}/{total_mb:.1} MB)"),
+                                0.08 + frac * 0.77,
+                            )
+                        }
+                        _ => (format!("下载 {latest_version} · {dl_mb:.1} MB…"), 0.45_f32),
+                    }
+                }
+                SelfUpdateUiStage::Verifying => (
+                    format!("更新 {latest_version} · 校验 SHA-256 与解压中…"),
+                    0.90_f32,
+                ),
+                SelfUpdateUiStage::Applying => (
+                    format!("更新 {latest_version} · 原子替换主程序中…"),
+                    0.96_f32,
+                ),
+                SelfUpdateUiStage::Relaunching => {
+                    (format!("更新 {latest_version} 完成 · 正在重启…"), 1.0_f32)
+                }
+            };
+            (
+                label,
+                theme::cyan(),
+                true,
+                false,
+                true,
+                String::new(),
+                Some(ratio),
+                None,
+            )
+        }
+        AppUpdateUiState::ApplyFailed {
+            latest_version,
+            exe_zst_url,
+            reason,
+            ..
+        } => {
+            let can_retry = exe_zst_url.is_some();
+            let btn = if can_retry {
+                format!("重试一键热更新 ({latest_version})")
+            } else {
+                String::new()
+            };
+            (
+                format!("更新 {latest_version} 失败"),
+                theme::warning_text(),
+                true,
+                can_retry,
+                false,
+                btn,
+                None,
+                Some(reason.clone()),
+            )
+        }
         AppUpdateUiState::Failed(reason) => (
             if reason.is_empty() {
                 "检查失败".to_owned()
@@ -3303,14 +3736,23 @@ fn render_diagnostics_panel(app: &HexrsApp, cx: &mut Context<HexrsApp>) -> Div {
             },
             theme::warning_text(),
             false,
+            false,
+            false,
+            String::new(),
+            None,
+            None,
         ),
     };
-    let check_app_update_btn_label = if app.app_update_in_flight {
+    let check_app_update_btn_label = if is_self_updating {
+        "热更新进行中…"
+    } else if app.app_update_in_flight {
         "检查软件更新中…"
     } else {
         "检查软件更新"
     };
-    let release_btn_label = if has_app_update {
+    let release_btn_label = if can_self_update {
+        "网页下载 ↗"
+    } else if has_app_update {
         "前往下载新版本 ↗"
     } else {
         "查看 Release ↗"
@@ -3630,6 +4072,63 @@ fn render_diagnostics_panel(app: &HexrsApp, cx: &mut Context<HexrsApp>) -> Div {
                             app_update_label,
                             app_update_color,
                         ))
+                        .when_some(self_update_progress_ratio, |col, ratio| {
+                            let track_w = 360.0_f32;
+                            let fill_w = (track_w * ratio).clamp(8.0, track_w);
+                            col.child(
+                                div()
+                                    .mt(px(2.0))
+                                    .w(px(track_w))
+                                    .h(px(6.0))
+                                    .rounded(px(3.0))
+                                    .overflow_hidden()
+                                    .bg(theme::card_elevated_bg())
+                                    .border_1()
+                                    .border_color(theme::border_cyan())
+                                    .child(div().h_full().w(px(fill_w)).bg(theme::cyan())),
+                            )
+                        })
+                        .when_some(self_update_error, |col, err_msg| {
+                            col.child(
+                                div()
+                                    .mt(px(2.0))
+                                    .px_2()
+                                    .py(px(4.0))
+                                    .rounded(px(3.0))
+                                    .bg(theme::warning_bg())
+                                    .border_1()
+                                    .border_color(theme::warning_border())
+                                    .text_size(px(10.0))
+                                    .text_color(theme::warning_text())
+                                    .child(format!(
+                                        "热更新失败：{err_msg}（可点击下方重试，或点击底部“网页下载 ↗”手动替换）"
+                                    )),
+                            )
+                        })
+                        .when(can_self_update, |col| {
+                            col.child(
+                                div()
+                                    .id("apply-app-self-update-btn")
+                                    .mt(px(2.0))
+                                    .cursor_pointer()
+                                    .px_3()
+                                    .py(px(5.0))
+                                    .rounded(px(3.0))
+                                    .bg(theme::gold_dim())
+                                    .border_1()
+                                    .border_color(theme::border_gold())
+                                    .hover(|s| s.bg(theme::card_elevated_bg()))
+                                    .flex()
+                                    .justify_center()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(theme::gold())
+                                    .child(self_update_btn_label)
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.trigger_app_self_update(cx);
+                                    })),
+                            )
+                        })
                         .child(diag_row_colored(
                             "WinRT OCR 引擎",
                             ocr_engine_label,
@@ -4190,7 +4689,11 @@ fn render_diagnostics_panel(app: &HexrsApp, cx: &mut Context<HexrsApp>) -> Div {
                                 .justify_center()
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme::text_primary())
+                                .text_color(if is_self_updating {
+                                    theme::cyan()
+                                } else {
+                                    theme::text_primary()
+                                })
                                 .child(check_app_update_btn_label)
                                 .on_click(cx.listener(|this, _event, _window, cx| {
                                     this.trigger_app_update_check(cx);
@@ -4204,13 +4707,13 @@ fn render_diagnostics_panel(app: &HexrsApp, cx: &mut Context<HexrsApp>) -> Div {
                                 .px_2()
                                 .py_1()
                                 .rounded(px(3.0))
-                                .bg(if has_app_update {
+                                .bg(if has_app_update && !can_self_update {
                                     theme::gold_dim()
                                 } else {
                                     theme::cyan_dim()
                                 })
                                 .border_1()
-                                .border_color(if has_app_update {
+                                .border_color(if has_app_update && !can_self_update {
                                     theme::border_gold()
                                 } else {
                                     theme::border_cyan()
@@ -4220,7 +4723,7 @@ fn render_diagnostics_panel(app: &HexrsApp, cx: &mut Context<HexrsApp>) -> Div {
                                 .justify_center()
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(if has_app_update {
+                                .text_color(if has_app_update && !can_self_update {
                                     theme::gold()
                                 } else {
                                     theme::cyan()
@@ -4270,6 +4773,16 @@ fn format_window_mode_tray_label(info: &GameWindowModeInfo) -> (&'static str, bo
 fn resolve_release_open_url(state: &AppUpdateUiState) -> &str {
     match state {
         AppUpdateUiState::UpdateAvailable {
+            release_url,
+            download_url,
+            ..
+        }
+        | AppUpdateUiState::SelfUpdating {
+            release_url,
+            download_url,
+            ..
+        }
+        | AppUpdateUiState::ApplyFailed {
             release_url,
             download_url,
             ..
@@ -4641,6 +5154,8 @@ mod tests {
                 latest_version: "v0.2.0".to_owned(),
                 release_url: "https://github.com/zoffyultraman/Hexrs/releases/tag/v0.2.0".to_owned(),
                 download_url: Some("https://github.com/zoffyultraman/Hexrs/releases/download/v0.2.0/Hexrs.zip".to_owned()),
+                exe_zst_url: Some("https://github.com/zoffyultraman/Hexrs/releases/download/v0.2.0/Hexrs.exe.zst".to_owned()),
+                sha256_url: Some("https://github.com/zoffyultraman/Hexrs/releases/download/v0.2.0/SHA256SUMS.txt".to_owned()),
                 is_prerelease: false,
             }),
             "https://github.com/zoffyultraman/Hexrs/releases/tag/v0.2.0"
@@ -4650,9 +5165,23 @@ mod tests {
                 latest_version: "v0.2.0".to_owned(),
                 release_url: String::new(),
                 download_url: Some("https://github.com/zoffyultraman/Hexrs/releases/download/v0.2.0/Hexrs.zip".to_owned()),
+                exe_zst_url: None,
+                sha256_url: None,
                 is_prerelease: true,
             }),
             "https://github.com/zoffyultraman/Hexrs/releases/download/v0.2.0/Hexrs.zip"
+        );
+        assert_eq!(
+            resolve_release_open_url(&AppUpdateUiState::ApplyFailed {
+                latest_version: "v0.2.0".to_owned(),
+                release_url: "https://github.com/zoffyultraman/Hexrs/releases/tag/v0.2.0".to_owned(),
+                download_url: None,
+                exe_zst_url: Some("https://github.com/zoffyultraman/Hexrs/releases/download/v0.2.0/Hexrs.exe.zst".to_owned()),
+                sha256_url: None,
+                is_prerelease: false,
+                reason: "network timeout".to_owned(),
+            }),
+            "https://github.com/zoffyultraman/Hexrs/releases/tag/v0.2.0"
         );
     }
 

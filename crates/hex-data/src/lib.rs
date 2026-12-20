@@ -12,9 +12,10 @@ pub mod situational;
 pub mod updater;
 
 pub use app_update::{
-    check_app_update, check_app_update_async, spawn_app_update_check, AppUpdateConfig,
-    AppUpdateOutcome, ParsedAppVersion, VersionChannel, DEFAULT_RELEASES_API_URL,
-    DEFAULT_RELEASES_PAGE_URL,
+    check_app_update, check_app_update_async, cleanup_stale_self_update_files,
+    spawn_app_update_check, spawn_self_update, AppUpdateConfig, AppUpdateOutcome,
+    ParsedAppVersion, SelfUpdateProgress, SelfUpdateRequest, VersionChannel,
+    DEFAULT_RELEASES_API_URL, DEFAULT_RELEASES_PAGE_URL,
 };
 
 pub use db::{

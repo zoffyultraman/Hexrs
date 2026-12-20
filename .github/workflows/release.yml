@@ -138,7 +138,17 @@ jobs:
           $item = Get-Item $zipPath
           $mb = [math]::Round($item.Length / 1MB, 2)
           Write-Host "Release archive size: $($item.Length) bytes ($mb MB)"
+
+          # Build standalone Zstd-compressed Hexrs.exe and SHA256SUMS.txt for in-app self-update
+          $exePath = "target/x86_64-pc-windows-msvc/release/Hexrs.exe"
+          $exeZstPath = "dist/Hexrs.exe.zst"
+          $sha256Path = "dist/SHA256SUMS.txt"
+          python -c "import hashlib, pathlib, sys, zstandard as zstd; exe = pathlib.Path(sys.argv[1]); zst = pathlib.Path(sys.argv[2]); zp = pathlib.Path(sys.argv[3]); sums = pathlib.Path(sys.argv[4]); raw = exe.read_bytes(); comp = zstd.ZstdCompressor(level=19).compress(raw); zst.write_bytes(comp); h = lambda b: hashlib.sha256(b).hexdigest(); lines = [f'{h(comp)}  {zst.name}', f'{h(raw)}  {exe.name}', f'{h(zp.read_bytes())}  {zp.name}']; sums.write_text('\n'.join(lines) + '\n', encoding='utf-8'); print(f'Hexrs.exe={len(raw)}B -> Hexrs.exe.zst={len(comp)}B'); print('\n'.join(lines))" "$exePath" "$exeZstPath" "$zipPath" "$sha256Path"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
           Add-Content -Path $env:GITHUB_ENV -Value "RELEASE_ZIP_PATH=$zipPath"
+          Add-Content -Path $env:GITHUB_ENV -Value "RELEASE_EXE_ZST_PATH=$exeZstPath"
+          Add-Content -Path $env:GITHUB_ENV -Value "RELEASE_SHA256_PATH=$sha256Path"
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/')
@@ -146,7 +156,10 @@ jobs:
         with:
           name: "Hexrs ${{ github.ref_name }} (Windows x86_64)"
           prerelease: ${{ contains(github.ref_name, 'alpha') || contains(github.ref_name, 'beta') || contains(github.ref_name, 'rc') }}
-          files: ${{ env.RELEASE_ZIP_PATH }}
+          files: |
+            ${{ env.RELEASE_ZIP_PATH }}
+            ${{ env.RELEASE_EXE_ZST_PATH }}
+            ${{ env.RELEASE_SHA256_PATH }}
           generate_release_notes: true
           body: |
             ## Hexrs `${{ github.ref_name }}`（${{ (contains(github.ref_name, 'alpha') || contains(github.ref_name, 'beta') || contains(github.ref_name, 'rc')) && '测试版' || '正式版' }} / Windows x86_64）
@@ -154,7 +167,7 @@ jobs:
             > ⚠️ **架构说明**：当前仅支持 **Windows x86_64 (64位)** 架构，暂不支持 ARM64 或 32 位系统。
 
             ### 使用方式
-            1. 下载下方压缩包 `Hexrs-${{ github.ref_name }}-windows-x86_64.zip` 并解压，内含完整根目录 `Hexrs/`：
+            1. **首次安装**：下载下方压缩包 `Hexrs-${{ github.ref_name }}-windows-x86_64.zip` 并解压，内含完整根目录 `Hexrs/`：
                ```text
                Hexrs/
                ├── Hexrs.exe          # 主程序
@@ -165,10 +178,11 @@ jobs:
                    ├── version.txt    # 数据库版本标记
                    └── rating_titles.json  # 自定义召唤师称号梯度配置（支持热加载）
                ```
+               **老版本升级**：客户端已内置**应用内一键热更新**（自动下载 `Hexrs.exe.zst`、校验 `SHA256SUMS.txt`、原地原子替换并重启，保留个人战绩与配置）。
             2. 双击 `Hexrs/Hexrs.exe` 运行；若国服/WeGame 以管理员权限运行导致无法读取 LCU，请在托盘右键选择“以管理员身份运行”。
             3. 选人界面自动展示英雄胜率、出装/海克斯推荐及队友综合评分，并支持**自动接受对局**与**自动同步推荐出装至游戏内原生商店**；加载界面自动展示双方 10 人综合评分与开黑/连胜标签；局内长按 `Tab` 键查看 10 人实时战绩评分，左上角可折叠出装 HUD（支持切换右上角）提供 6 件核心出装 + 3 格独立局势动态推荐、**泉水买装经济提醒**（含 `可买` 角标）与**我方/敌方水晶复活倒计时**。
             4. 局内游戏画面请设置为**无边框窗口化**，客户端已内置**独占全屏 (`WindowMode=0`) 自动检测预警**；并在托盘提供**本地个人海克斯复盘与战绩统计**（独立存储于 `data/personal_history.db`，严格零 PII，不受 `meta.db` 热更新影响）。
-            5. 客户端内置版本号显示、GitHub Releases 自动更新检测及 Windows 中文 OCR 启动自检与一键修复指引（托盘菜单 / 诊断面板均可查看）。
+            5. 客户端内置版本号显示、GitHub Releases 一键热更新（`Hexrs.exe.zst` + `SHA256SUMS.txt` 校验）及 Windows 中文 OCR 启动自检与一键修复指引（托盘菜单 / 诊断面板均可查看）。
 
             ### 开源协议与数据归属
             - **程序源代码**：遵循根目录 `Hexrs/LICENSE`（[GNU GPL-3.0](https://www.gnu.org/licenses/gpl-3.0.html)）。

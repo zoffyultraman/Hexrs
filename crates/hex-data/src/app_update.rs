@@ -1,24 +1,42 @@
-//! Client application version parsing, ordering, and GitHub Releases update checker.
+//! Client application version parsing, GitHub Releases checker, and atomic in-app self-updater.
 
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use crossbeam_channel::Sender;
 use reqwest::header::{ACCEPT, USER_AGENT};
 use serde::Deserialize;
-use tracing::debug;
+use sha2::{Digest, Sha256};
+use tracing::{debug, info, warn};
 
 pub const DEFAULT_RELEASES_API_URL: &str =
     "https://api.github.com/repos/zoffyultraman/Hexrs/releases?per_page=10";
 pub const DEFAULT_RELEASES_PAGE_URL: &str = "https://github.com/zoffyultraman/Hexrs/releases";
 const ENV_RELEASES_API_URL: &str = "HEXRS_RELEASES_API_URL";
+const ENV_UPDATE_MIRROR_PREFIX: &str = "HEXRS_UPDATE_MIRROR_PREFIX";
+
+const SELF_UPDATE_ASSET_EXE_ZST: &str = "Hexrs.exe.zst";
+const SELF_UPDATE_ASSET_EXE: &str = "Hexrs.exe";
+const SELF_UPDATE_BACKUP_SUFFIX: &str = ".old";
+const SELF_UPDATE_STAGING_SUFFIX: &str = ".new";
+const SELF_UPDATE_PROBE_FILE: &str = ".hexrs_update_probe";
+const MAX_COMPRESSED_EXE_BYTES: u64 = 80 * 1024 * 1024;
+const MAX_DECOMPRESSED_EXE_BYTES: u64 = 120 * 1024 * 1024;
+const MIN_DECOMPRESSED_EXE_BYTES: usize = 1_000_000;
+const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(80);
+const CHUNK_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const CHECKSUM_FETCH_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Configuration for checking remote GitHub Releases for newer Hexrs client builds.
 #[derive(Debug, Clone)]
 pub struct AppUpdateConfig {
     pub releases_api_url: String,
     pub request_timeout_secs: u64,
+    pub mirror_prefix: Option<String>,
 }
 
 impl Default for AppUpdateConfig {
@@ -26,21 +44,27 @@ impl Default for AppUpdateConfig {
         Self {
             releases_api_url: DEFAULT_RELEASES_API_URL.to_owned(),
             request_timeout_secs: 10,
+            mirror_prefix: None,
         }
     }
 }
 
 impl AppUpdateConfig {
-    /// Builds `AppUpdateConfig` from `HEXRS_RELEASES_API_URL` or the default GitHub Releases API URL.
+    /// Builds `AppUpdateConfig` from `HEXRS_RELEASES_API_URL` and optional `HEXRS_UPDATE_MIRROR_PREFIX`.
     pub fn from_env() -> Self {
         let releases_api_url = std::env::var(ENV_RELEASES_API_URL)
             .ok()
             .map(|raw| raw.trim().to_owned())
             .filter(|trimmed| !trimmed.is_empty())
             .unwrap_or_else(|| DEFAULT_RELEASES_API_URL.to_owned());
+        let mirror_prefix = std::env::var(ENV_UPDATE_MIRROR_PREFIX)
+            .ok()
+            .map(|raw| raw.trim().to_owned())
+            .filter(|trimmed| trimmed.starts_with("https://"));
         Self {
             releases_api_url,
             request_timeout_secs: 10,
+            mirror_prefix,
         }
     }
 }
@@ -58,9 +82,38 @@ pub enum AppUpdateOutcome {
         latest_version: String,
         release_url: String,
         download_url: Option<String>,
+        exe_zst_url: Option<String>,
+        sha256_url: Option<String>,
         is_prerelease: bool,
         published_at: String,
     },
+}
+
+/// Parameters required to download, verify, and atomically replace `Hexrs.exe`.
+#[derive(Debug, Clone)]
+pub struct SelfUpdateRequest {
+    pub target_version: String,
+    pub exe_zst_url: String,
+    pub sha256_url: Option<String>,
+    pub current_version: String,
+    pub mirror_prefix: Option<String>,
+    pub download_timeout_secs: u64,
+}
+
+/// Live progress events emitted by the background `Hexrs.exe` self-updater thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SelfUpdateProgress {
+    FetchingChecksums,
+    Downloading {
+        downloaded_bytes: u64,
+        total_bytes: Option<u64>,
+    },
+    Verifying,
+    Applying,
+    ReadyToRelaunch {
+        exe_path: PathBuf,
+    },
+    Failed(String),
 }
 
 /// Release maturity rank ordered from earliest pre-release to stable release.
@@ -329,11 +382,51 @@ fn evaluate_releases(releases: &[GithubRelease], current_version: &str) -> AppUp
             })
             .map(|asset| asset.browser_download_url.trim().to_owned());
 
+        let exe_zst_url = best_release
+            .assets
+            .iter()
+            .find(|asset| {
+                let url = asset.browser_download_url.trim();
+                let name = asset.name.trim();
+                url.starts_with("https://") && name.eq_ignore_ascii_case(SELF_UPDATE_ASSET_EXE_ZST)
+            })
+            .or_else(|| {
+                best_release.assets.iter().find(|asset| {
+                    let url = asset.browser_download_url.trim();
+                    let name = asset.name.trim();
+                    url.starts_with("https://")
+                        && (name.to_ascii_lowercase().ends_with(".exe.zst")
+                            || url.to_ascii_lowercase().ends_with(".exe.zst"))
+                })
+            })
+            .map(|asset| asset.browser_download_url.trim().to_owned());
+
+        let sha256_url = best_release
+            .assets
+            .iter()
+            .find(|asset| {
+                let url = asset.browser_download_url.trim();
+                let name = asset.name.trim();
+                url.starts_with("https://") && name.eq_ignore_ascii_case("SHA256SUMS.txt")
+            })
+            .or_else(|| {
+                best_release.assets.iter().find(|asset| {
+                    let url = asset.browser_download_url.trim();
+                    let name_lower = asset.name.trim().to_ascii_lowercase();
+                    url.starts_with("https://")
+                        && name_lower.contains("sha256")
+                        && name_lower.ends_with(".txt")
+                })
+            })
+            .map(|asset| asset.browser_download_url.trim().to_owned());
+
         AppUpdateOutcome::UpdateAvailable {
             current_version: current_trimmed.to_owned(),
             latest_version,
             release_url,
             download_url,
+            exe_zst_url,
+            sha256_url,
             is_prerelease: !target_is_stable,
             published_at: best_release.published_at.trim().to_owned(),
         }
@@ -415,6 +508,414 @@ pub fn spawn_app_update_check(
     {
         debug!(error = %err, "failed to spawn background app update check thread");
     }
+}
+
+/// Removes leftover `Hexrs.exe.old` / `Hexrs.exe.new` files from a prior self-update on startup.
+///
+/// Spawns a lightweight background retry loop only when stale files actually exist, so normal
+/// startups incur zero extra thread overhead while giving a just-exited old instance time to
+/// release its NTFS executable handle.
+pub fn cleanup_stale_self_update_files() {
+    let Ok(current_exe) = std::env::current_exe() else {
+        return;
+    };
+    let backup_path = sibling_with_appended_suffix(&current_exe, SELF_UPDATE_BACKUP_SUFFIX);
+    let staging_path = sibling_with_appended_suffix(&current_exe, SELF_UPDATE_STAGING_SUFFIX);
+    if !backup_path.exists() && !staging_path.exists() {
+        return;
+    }
+
+    if let Err(err) = thread::Builder::new()
+        .name("hex-data-update-cleanup".to_owned())
+        .spawn(move || {
+            for attempt in 0..8 {
+                let mut still_locked = false;
+                for path in [&backup_path, &staging_path] {
+                    if !path.exists() {
+                        continue;
+                    }
+                    match fs::remove_file(path) {
+                        Ok(()) => {
+                            info!(path = %path.display(), "cleaned up stale self-update artifact");
+                        }
+                        Err(err) => {
+                            still_locked = true;
+                            debug!(
+                                attempt,
+                                path = %path.display(),
+                                error = %err,
+                                "deferred stale self-update cleanup; retrying"
+                            );
+                        }
+                    }
+                }
+                if !still_locked {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(250));
+            }
+        })
+    {
+        warn!(error = %err, "failed to spawn self-update cleanup thread");
+    }
+}
+
+/// Spawns a background OS thread to download, verify, and atomically replace `Hexrs.exe`.
+pub fn spawn_self_update(request: SelfUpdateRequest, tx: Sender<SelfUpdateProgress>) {
+    let tx_fail = tx.clone();
+    if let Err(err) = thread::Builder::new()
+        .name("hex-data-self-update".to_owned())
+        .spawn(move || {
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(err) => {
+                    let _ = tx.send(SelfUpdateProgress::Failed(format!(
+                        "初始化更新运行时失败：{err}"
+                    )));
+                    return;
+                }
+            };
+            if let Err(err) = rt.block_on(apply_self_update_async(&request, &tx)) {
+                warn!(
+                    target_version = %request.target_version,
+                    error = %err,
+                    "in-app self-update failed"
+                );
+                let _ = tx.send(SelfUpdateProgress::Failed(err.to_string()));
+            }
+        })
+    {
+        let _ = tx_fail.send(SelfUpdateProgress::Failed(format!(
+            "启动后台更新线程失败：{err}"
+        )));
+    }
+}
+
+async fn apply_self_update_async(
+    request: &SelfUpdateRequest,
+    tx: &Sender<SelfUpdateProgress>,
+) -> Result<()> {
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (request, tx);
+        bail!("应用内一键热更新仅支持 Windows 客户端，请点击“网页下载”获取安装包");
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let current_exe =
+            std::env::current_exe().context("无法获取当前 Hexrs.exe 路径")?;
+        let exe_dir = current_exe
+            .parent()
+            .context("无法解析 Hexrs.exe 所在目录")?;
+
+        check_dir_writable(exe_dir)?;
+
+        let exe_zst_url =
+            apply_mirror_prefix(&request.exe_zst_url, request.mirror_prefix.as_deref())?;
+        let sha256_url = match request.sha256_url.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => {
+                Some(apply_mirror_prefix(raw, request.mirror_prefix.as_deref())?)
+            }
+            _ => None,
+        };
+
+        let ua_version = {
+            let trimmed = request.current_version.trim();
+            if trimmed.is_empty() {
+                "unknown"
+            } else {
+                trimmed
+            }
+        };
+        let user_agent = format!("Hexrs/{ua_version}");
+
+        let total_timeout = Duration::from_secs(request.download_timeout_secs.max(180));
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(total_timeout)
+            .build()
+            .context("初始化更新 HTTP 客户端失败")?;
+
+        let mut expected_zst_sha: Option<String> = None;
+        let mut expected_exe_sha: Option<String> = None;
+        if let Some(sums_url) = sha256_url {
+            let _ = tx.send(SelfUpdateProgress::FetchingChecksums);
+            let sums_text = http
+                .get(&sums_url)
+                .header(USER_AGENT, &user_agent)
+                .timeout(CHECKSUM_FETCH_TIMEOUT)
+                .send()
+                .await
+                .context("获取 SHA256SUMS.txt 校验文件失败，请检查网络连接")?
+                .error_for_status()
+                .context("SHA256SUMS.txt 返回异常状态码")?
+                .text()
+                .await
+                .context("读取 SHA256SUMS.txt 内容失败")?;
+
+            expected_zst_sha = parse_sha256sums_for_file(&sums_text, SELF_UPDATE_ASSET_EXE_ZST);
+            expected_exe_sha = parse_sha256sums_for_file(&sums_text, SELF_UPDATE_ASSET_EXE);
+            if expected_zst_sha.is_none() && expected_exe_sha.is_none() {
+                bail!("SHA256SUMS.txt 缺少 Hexrs.exe.zst 校验摘要，已中止替换");
+            }
+        }
+
+        let _ = tx.send(SelfUpdateProgress::Downloading {
+            downloaded_bytes: 0,
+            total_bytes: None,
+        });
+
+        let mut resp = http
+            .get(&exe_zst_url)
+            .header(USER_AGENT, &user_agent)
+            .send()
+            .await
+            .context("连接 GitHub 下载更新包失败，请稍后重试或点击网页下载")?
+            .error_for_status()
+            .context("更新包下载接口返回异常状态码")?;
+
+        let total_bytes = resp.content_length();
+        if let Some(total) = total_bytes {
+            if total > MAX_COMPRESSED_EXE_BYTES {
+                bail!("更新包体积异常（超过安全上限），已中止下载");
+            }
+        }
+
+        let initial_cap = total_bytes
+            .map(|n| n.min(MAX_COMPRESSED_EXE_BYTES) as usize)
+            .unwrap_or(6 * 1024 * 1024);
+        let mut compressed = Vec::with_capacity(initial_cap);
+        let mut last_emit = Instant::now() - PROGRESS_EMIT_INTERVAL;
+
+        loop {
+            let next_chunk = tokio::time::timeout(CHUNK_READ_TIMEOUT, resp.chunk())
+                .await
+                .context("下载更新包超时（网络中断或速度过慢）")?
+                .context("读取更新包数据流失败")?;
+            let Some(chunk) = next_chunk else {
+                break;
+            };
+            let new_len = compressed.len() as u64 + chunk.len() as u64;
+            if new_len > MAX_COMPRESSED_EXE_BYTES {
+                bail!("下载数据超过安全上限，已中止更新");
+            }
+            compressed.extend_from_slice(&chunk);
+            if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
+                let _ = tx.send(SelfUpdateProgress::Downloading {
+                    downloaded_bytes: compressed.len() as u64,
+                    total_bytes,
+                });
+                last_emit = Instant::now();
+            }
+        }
+
+        let _ = tx.send(SelfUpdateProgress::Downloading {
+            downloaded_bytes: compressed.len() as u64,
+            total_bytes: total_bytes.or(Some(compressed.len() as u64)),
+        });
+
+        let _ = tx.send(SelfUpdateProgress::Verifying);
+
+        if let Some(expected) = expected_zst_sha.as_deref() {
+            let actual = sha256_hex(&compressed);
+            if !actual.eq_ignore_ascii_case(expected) {
+                bail!("更新包 SHA-256 校验失败（文件可能损坏），已取消替换");
+            }
+        }
+
+        let mut decoder = zstd::stream::Decoder::new(&compressed[..])
+            .context("无法解析 Zstd 压缩流（下载内容可能不完整）")?;
+        let mut decompressed = Vec::with_capacity(compressed.len().saturating_mul(2));
+        decoder
+            .by_ref()
+            .take(MAX_DECOMPRESSED_EXE_BYTES + 1)
+            .read_to_end(&mut decompressed)
+            .context("解压 Hexrs.exe.zst 失败")?;
+
+        if decompressed.len() as u64 > MAX_DECOMPRESSED_EXE_BYTES {
+            bail!("解压后的主程序体积超过安全上限，已取消替换");
+        }
+
+        if let Some(expected) = expected_exe_sha.as_deref() {
+            let actual = sha256_hex(&decompressed);
+            if !actual.eq_ignore_ascii_case(expected) {
+                bail!("解压后 Hexrs.exe 的 SHA-256 校验不匹配，已取消替换");
+            }
+        }
+
+        validate_windows_pe_binary(&decompressed)?;
+
+        let _ = tx.send(SelfUpdateProgress::Applying);
+        replace_executable_atomically(&current_exe, &decompressed)?;
+
+        info!(
+            target_version = %request.target_version,
+            exe = %current_exe.display(),
+            bytes = decompressed.len(),
+            "Hexrs.exe atomically replaced; signaling UI to relaunch"
+        );
+        let _ = tx.send(SelfUpdateProgress::ReadyToRelaunch {
+            exe_path: current_exe,
+        });
+        Ok(())
+    }
+}
+
+fn sibling_with_appended_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn apply_mirror_prefix(url: &str, mirror_prefix: Option<&str>) -> Result<String> {
+    let trimmed_url = url.trim();
+    if !trimmed_url.starts_with("https://") {
+        bail!("拒绝使用非 HTTPS 更新地址");
+    }
+    let Some(raw_prefix) = mirror_prefix.map(str::trim).filter(|p| !p.is_empty()) else {
+        return Ok(trimmed_url.to_owned());
+    };
+    if !raw_prefix.starts_with("https://") {
+        bail!("镜像前缀 HEXRS_UPDATE_MIRROR_PREFIX 必须以 https:// 开头");
+    }
+    if trimmed_url.starts_with(raw_prefix) {
+        return Ok(trimmed_url.to_owned());
+    }
+    if raw_prefix.ends_with('/') {
+        Ok(format!("{raw_prefix}{trimmed_url}"))
+    } else {
+        Ok(format!("{raw_prefix}/{trimmed_url}"))
+    }
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn parse_sha256sums_for_file(content: &str, filename: &str) -> Option<String> {
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.splitn(2, char::is_whitespace);
+        let Some(hash) = parts.next().map(str::trim) else {
+            continue;
+        };
+        let Some(rest) = parts.next().map(str::trim) else {
+            continue;
+        };
+        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let candidate = rest.trim_start_matches('*').trim();
+        let basename = candidate
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(candidate);
+        if basename.eq_ignore_ascii_case(filename) {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn validate_pe_header(bytes: &[u8]) -> Result<()> {
+    if bytes.len() < 0x40 || &bytes[0..2] != b"MZ" {
+        bail!("更新文件缺少有效的 Windows 可执行文件头 (MZ)");
+    }
+    let pe_offset = u32::from_le_bytes([bytes[0x3c], bytes[0x3d], bytes[0x3e], bytes[0x3f]]) as usize;
+    let Some(pe_end) = pe_offset.checked_add(4) else {
+        bail!("更新文件 PE 头偏移无效");
+    };
+    if pe_end > bytes.len() || &bytes[pe_offset..pe_end] != b"PE\0\0" {
+        bail!("更新文件缺少有效的 Windows PE 签名");
+    }
+    Ok(())
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn validate_windows_pe_binary(bytes: &[u8]) -> Result<()> {
+    validate_pe_header(bytes)?;
+    if bytes.len() < MIN_DECOMPRESSED_EXE_BYTES {
+        bail!(
+            "更新程序体积过小（{} 字节），疑似不完整文件，已取消替换",
+            bytes.len()
+        );
+    }
+    if bytes.len() as u64 > MAX_DECOMPRESSED_EXE_BYTES {
+        bail!("更新程序体积超过安全上限，已取消替换");
+    }
+    Ok(())
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn check_dir_writable(dir: &Path) -> Result<()> {
+    let probe = dir.join(SELF_UPDATE_PROBE_FILE);
+    match File::create(&probe) {
+        Ok(file) => {
+            drop(file);
+            let _ = fs::remove_file(&probe);
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            bail!("当前程序目录无写入权限，请右键托盘选择“以管理员身份重启”后再更新")
+        }
+        Err(err) => Err(err).with_context(|| format!("程序目录不可写：{}", dir.display())),
+    }
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn replace_executable_atomically(current_exe: &Path, new_bytes: &[u8]) -> Result<()> {
+    let staging_path = sibling_with_appended_suffix(current_exe, SELF_UPDATE_STAGING_SUFFIX);
+    let backup_path = sibling_with_appended_suffix(current_exe, SELF_UPDATE_BACKUP_SUFFIX);
+
+    {
+        let mut staging_file = File::create(&staging_path)
+            .with_context(|| format!("无法创建临时更新文件 {}", staging_path.display()))?;
+        if let Err(err) = staging_file
+            .write_all(new_bytes)
+            .and_then(|()| staging_file.sync_all())
+        {
+            drop(staging_file);
+            let _ = fs::remove_file(&staging_path);
+            return Err(err).context("写入临时更新文件失败（请检查磁盘空间）");
+        }
+    }
+
+    if backup_path.exists() {
+        if let Err(err) = fs::remove_file(&backup_path) {
+            let _ = fs::remove_file(&staging_path);
+            return Err(err).context("清理旧版本残留文件 Hexrs.exe.old 失败，请重启后再试");
+        }
+    }
+
+    if let Err(err) = fs::rename(current_exe, &backup_path) {
+        let _ = fs::remove_file(&staging_path);
+        return Err(err).context("无法重命名当前 Hexrs.exe（可能被安全软件拦截或缺少写入权限）");
+    }
+
+    if let Err(err) = fs::rename(&staging_path, current_exe) {
+        let _ = fs::rename(&backup_path, current_exe);
+        let _ = fs::remove_file(&staging_path);
+        return Err(err).context("替换新版本 Hexrs.exe 失败，已自动回滚至旧版本");
+    }
+
+    Ok(())
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
 }
 
 #[cfg(test)]
@@ -506,7 +1007,9 @@ mod tests {
                 "prerelease": true,
                 "published_at": "2026-11-29T02:00:00Z",
                 "assets": [
-                    {"name": "Hexrs-beta_0.0.5-windows-x86_64.zip", "browser_download_url": "https://example.com/Hexrs-beta_0.0.5.zip"}
+                    {"name": "Hexrs-beta_0.0.5-windows-x86_64.zip", "browser_download_url": "https://example.com/Hexrs-beta_0.0.5.zip"},
+                    {"name": "Hexrs.exe.zst", "browser_download_url": "https://example.com/Hexrs.exe.zst"},
+                    {"name": "SHA256SUMS.txt", "browser_download_url": "https://example.com/SHA256SUMS.txt"}
                 ]
             }
         ]"#;
@@ -522,6 +1025,8 @@ mod tests {
                 release_url: "https://github.com/zoffyultraman/Hexrs/releases/tag/beta_0.0.5"
                     .to_owned(),
                 download_url: Some("https://example.com/Hexrs-beta_0.0.5.zip".to_owned()),
+                exe_zst_url: Some("https://example.com/Hexrs.exe.zst".to_owned()),
+                sha256_url: Some("https://example.com/SHA256SUMS.txt".to_owned()),
                 is_prerelease: true,
                 published_at: "2026-11-29T02:00:00Z".to_owned(),
             }
@@ -595,6 +1100,8 @@ mod tests {
                     release_url: "https://github.com/zoffyultraman/Hexrs/releases/tag/v0.0.1"
                         .to_owned(),
                     download_url: Some("https://example.com/Hexrs-v0.0.1.zip".to_owned()),
+                    exe_zst_url: None,
+                    sha256_url: None,
                     is_prerelease: false,
                     published_at: "2026-11-29T10:00:00Z".to_owned(),
                 }
@@ -650,9 +1157,61 @@ mod tests {
                 release_url: "https://github.com/zoffyultraman/Hexrs/releases/tag/v0.0.2"
                     .to_owned(),
                 download_url: Some("https://example.com/Hexrs-v0.0.2.zip".to_owned()),
+                exe_zst_url: None,
+                sha256_url: None,
                 is_prerelease: false,
                 published_at: "2026-12-02T10:00:00Z".to_owned(),
             }
+        );
+    }
+
+    #[test]
+    fn parses_sha256sums_validates_pe_header_and_mirror_prefix() {
+        let sums = "\
+# Hexrs release checksums
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  Hexrs.exe.zst
+BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB *dist/Hexrs.exe
+not-a-valid-hash  Hexrs.zip
+";
+        assert_eq!(
+            parse_sha256sums_for_file(sums, "Hexrs.exe.zst"),
+            Some("a".repeat(64))
+        );
+        assert_eq!(
+            parse_sha256sums_for_file(sums, "hexrs.exe"),
+            Some("b".repeat(64))
+        );
+        assert_eq!(parse_sha256sums_for_file(sums, "Hexrs.zip"), None);
+
+        // Valid minimal MZ + PE header passes `validate_pe_header`, fails min-size check.
+        let mut fake_pe = vec![0u8; 0x90];
+        fake_pe[0..2].copy_from_slice(b"MZ");
+        fake_pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        fake_pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        assert!(validate_pe_header(&fake_pe).is_ok());
+        assert!(validate_windows_pe_binary(&fake_pe).is_err());
+
+        // HTML error page fails PE header validation.
+        assert!(validate_pe_header(b"<html>502 Bad Gateway</html>").is_err());
+
+        // Mirror prefix validation and formatting.
+        assert_eq!(
+            apply_mirror_prefix(
+                "https://github.com/zoffyultraman/Hexrs/releases/download/v0.0.5/Hexrs.exe.zst",
+                Some("https://gh-proxy.com")
+            )
+            .expect("valid mirror"),
+            "https://gh-proxy.com/https://github.com/zoffyultraman/Hexrs/releases/download/v0.0.5/Hexrs.exe.zst"
+        );
+        assert!(apply_mirror_prefix("http://insecure.example/Hexrs.exe.zst", None).is_err());
+        assert!(
+            apply_mirror_prefix("https://example.com/a.zst", Some("http://bad-proxy")).is_err()
+        );
+
+        // Appending suffixes preserves `.exe` stem cleanly.
+        assert_eq!(
+            sibling_with_appended_suffix(Path::new("Hexrs.exe"), ".old"),
+            PathBuf::from("Hexrs.exe.old")
         );
     }
 }
