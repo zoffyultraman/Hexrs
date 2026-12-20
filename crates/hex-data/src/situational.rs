@@ -745,6 +745,43 @@ pub fn adapt_build_for_situation(
     base_plan
 }
 
+/// Builds a champion-archetype-appropriate pool of situational counter items for the native
+/// in-game shop item set block (deduplicated against `base_plan.items` and Lifeline-safe).
+pub fn build_counter_item_pool_for_hero(
+    own: &OwnHeroContext,
+    base_plan: &DynamicBuildPlan,
+) -> Vec<i32> {
+    let archetype = infer_own_archetype(own, base_plan);
+    let has_lifeline_in_base = base_plan
+        .items
+        .iter()
+        .any(|it| LIFELINE_GROUP.contains(&it.id));
+
+    let candidates: &[i32] = match archetype {
+        OwnArchetype::AdCrit => &[3033, 3036, 6695, 3153, 3156, 3091, 3026, 3111, 3047],
+        OwnArchetype::AdOnHit => &[6609, 3033, 3153, 6695, 3091, 3026, 3111, 3047],
+        OwnArchetype::AdAssassin => &[6609, 6695, 6694, 3156, 3026, 3111, 3047],
+        OwnArchetype::AdFighter => &[6609, 6695, 3071, 3156, 2504, 6333, 3111, 3047],
+        OwnArchetype::ApMage => &[3165, 3135, 6653, 3102, 3157, 3111],
+        OwnArchetype::Tank => &[3075, 2504, 4401, 3143, 3110, 3111, 3047],
+    };
+
+    let mut out = Vec::new();
+    for &id in candidates {
+        if base_plan.items.iter().any(|it| it.id == id) || out.contains(&id) {
+            continue;
+        }
+        if has_lifeline_in_base && LIFELINE_GROUP.contains(&id) {
+            continue;
+        }
+        out.push(id);
+        if out.len() >= 8 {
+            break;
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1091,5 +1128,26 @@ mod tests {
             .situational_items
             .iter()
             .any(|i| i.id == 3143 && i.situational_tag.as_deref() == Some("抗暴击")));
+    }
+
+    #[test]
+    fn builds_archetype_counter_pool_without_base_duplicates_or_lifeline_conflict() {
+        let fighter_own = OwnHeroContext {
+            hero_id: Some(875),
+            ad_weight: 0.92,
+            ap_weight: 0.08,
+            tank_score: 0.60,
+            playstyle_tag: "战士".to_owned(),
+            ..Default::default()
+        };
+        let base = make_plan("战士", &[3078, 3053, 3047, 6333, 3071, 3748], &[]);
+        let pool = build_counter_item_pool_for_hero(&fighter_own, &base);
+        // 3053 Sterak's is in base -> Maw (3156) must be omitted; base items 3047/6333/3071 omitted.
+        assert!(!pool.contains(&3156));
+        assert!(!pool.contains(&3047));
+        assert!(!pool.contains(&6333));
+        assert!(!pool.contains(&3071));
+        assert!(pool.contains(&6609)); // Chempunk GW
+        assert!(pool.contains(&2504)); // Kaenic MR
     }
 }

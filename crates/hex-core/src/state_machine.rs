@@ -13,14 +13,18 @@ use tokio::task::JoinHandle as TokioJoinHandle;
 use tokio::time::{interval, MissedTickBehavior};
 use tracing::{debug, info, warn};
 
-use crate::lcu::{GameflowSessionSnapshot, LcuClient, LcuWsEvent};
+use crate::lcu::{CurrentSummonerIdentity, GameflowSessionSnapshot, LcuClient, LcuWsEvent};
 use crate::live::LiveClient;
 use crate::models::{
-    AppEvent, AppMode, ChampSelectState, LiveGameState, LoadingPlayerSlot, LoadingScreenSnapshot,
-    LoadingTeamSide, RatingTitlesConfig, TeamSlot,
+    AppEvent, AppMode, ChampSelectState, GameWindowModeInfo, ItemSetSyncRequest, ItemSetSyncStatus,
+    LiveGameState, LoadingPlayerSlot, LoadingScreenSnapshot, LoadingTeamSide, RatingTitlesConfig,
+    TeamSlot,
 };
 use crate::player_rating::{analyze_team_ratings, MatchFetchResult};
-use crate::process::{LcuCredentials, ProcessMonitor, ProcessSnapshot};
+use crate::process::{
+    detect_local_game_window_mode, window_mode_from_raw, LcuCredentials, ProcessMonitor,
+    ProcessSnapshot,
+};
 use crate::sgp::{get_sgp_match_history_url, get_sgp_server_id, SgpClient};
 
 const PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(1500);
@@ -43,6 +47,7 @@ pub struct CoreDiagnostics {
     pub live_api_active: bool,
     pub is_elevated: bool,
     pub lcu_diagnostic: Option<String>,
+    pub window_mode: GameWindowModeInfo,
 }
 
 #[derive(Debug, Default)]
@@ -53,11 +58,18 @@ struct CoreSharedState {
     in_champ_select: bool,
     live_api_active: bool,
     last_lcu_error: Option<String>,
+    window_mode: GameWindowModeInfo,
+}
+
+enum CoreCommand {
+    SyncItemSet(ItemSetSyncRequest),
+    RefreshWindowMode,
 }
 
 /// Control handle for querying core state and cleanly shutting down the background service.
 pub struct CoreHandle {
     shutdown_tx: watch::Sender<bool>,
+    cmd_tx: mpsc::UnboundedSender<CoreCommand>,
     shared: Arc<RwLock<CoreSharedState>>,
     join_handle: Option<JoinHandle<()>>,
 }
@@ -128,9 +140,28 @@ impl CoreHandle {
                     live_api_active: guard.live_api_active,
                     is_elevated: guard.snapshot.is_elevated,
                     lcu_diagnostic,
+                    window_mode: guard.window_mode.clone(),
                 }
             })
             .unwrap_or_default()
+    }
+
+    /// Returns the latest detected League display window mode (`Fullscreen` / `NonFullscreen` / `Unknown`).
+    pub fn window_mode(&self) -> GameWindowModeInfo {
+        self.shared
+            .read()
+            .map(|guard| guard.window_mode.clone())
+            .unwrap_or_default()
+    }
+
+    /// Queues an asynchronous LCU shop item-set sync for the active champion.
+    pub fn sync_item_set(&self, req: ItemSetSyncRequest) {
+        let _ = self.cmd_tx.send(CoreCommand::SyncItemSet(req));
+    }
+
+    /// Queues an immediate re-check of League's display `WindowMode` (`game.cfg` + LCU game-settings).
+    pub fn refresh_window_mode(&self) {
+        let _ = self.cmd_tx.send(CoreCommand::RefreshWindowMode);
     }
 
     /// Signals the background Tokio runtime to stop and joins its worker thread.
@@ -156,6 +187,7 @@ impl CoreRuntime {
     pub fn spawn() -> Result<(Receiver<AppEvent>, CoreHandle)> {
         let (event_tx, event_rx) = unbounded::<AppEvent>();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<CoreCommand>();
         let shared = Arc::new(RwLock::new(CoreSharedState::default()));
         let shared_clone = Arc::clone(&shared);
 
@@ -174,7 +206,7 @@ impl CoreRuntime {
                     }
                 };
 
-                rt.block_on(run_coordinator(event_tx, shutdown_rx, shared_clone));
+                rt.block_on(run_coordinator(event_tx, shutdown_rx, cmd_rx, shared_clone));
             })
             .context("failed to spawn hex-core-runtime thread")?;
 
@@ -182,6 +214,7 @@ impl CoreRuntime {
             event_rx,
             CoreHandle {
                 shutdown_tx,
+                cmd_tx,
                 shared,
                 join_handle: Some(join_handle),
             },
@@ -206,7 +239,9 @@ struct CoordinatorChannels {
     ratings_tx: mpsc::UnboundedSender<Vec<(String, MatchFetchResult)>>,
     loading_session_tx: mpsc::UnboundedSender<Option<GameflowSessionSnapshot>>,
     loading_ratings_tx: mpsc::UnboundedSender<Vec<(String, MatchFetchResult)>>,
-    local_puuid_tx: mpsc::UnboundedSender<Option<String>>,
+    local_identity_tx: mpsc::UnboundedSender<Option<CurrentSummonerIdentity>>,
+    window_mode_tx: mpsc::UnboundedSender<GameWindowModeInfo>,
+    item_set_result_tx: mpsc::UnboundedSender<ItemSetSyncStatus>,
 }
 
 struct CoordinatorState {
@@ -225,6 +260,10 @@ struct CoordinatorState {
     cached_subset_champions: Vec<i32>,
     last_champ_select: Option<ChampSelectState>,
     local_puuid: Option<String>,
+    local_identity: Option<CurrentSummonerIdentity>,
+    window_mode: GameWindowModeInfo,
+    window_mode_probe_in_flight: bool,
+    window_mode_force_emit: bool,
     last_ally_puuids: Vec<String>,
     last_champ_select_allies: Vec<LoadingPlayerSlot>,
     loading_session: Option<GameflowSessionSnapshot>,
@@ -266,6 +305,10 @@ impl CoordinatorState {
             cached_subset_champions: Vec::new(),
             last_champ_select: None,
             local_puuid: None,
+            local_identity: None,
+            window_mode: GameWindowModeInfo::default(),
+            window_mode_probe_in_flight: false,
+            window_mode_force_emit: false,
             last_ally_puuids: Vec::new(),
             last_champ_select_allies: Vec::new(),
             loading_session: None,
@@ -315,6 +358,7 @@ impl CoordinatorState {
             guard.in_champ_select = self.in_champ_select;
             guard.live_api_active = self.live_api_active;
             guard.last_lcu_error = self.last_lcu_error.clone();
+            guard.window_mode = self.window_mode.clone();
         }
 
         if mode_changed {
@@ -343,6 +387,7 @@ impl CoordinatorState {
             self.first_live_game_time = None;
             self.clear_loading_screen();
             self.clear_match_roster();
+            self.trigger_window_mode_probe(channels);
         }
 
         if creds_changed {
@@ -356,6 +401,7 @@ impl CoordinatorState {
             self.cached_subset_champions.clear();
             self.last_champ_select = None;
             self.local_puuid = None;
+            self.local_identity = None;
             self.last_ally_puuids.clear();
             self.last_champ_select_allies.clear();
             self.clear_loading_screen();
@@ -395,18 +441,19 @@ impl CoordinatorState {
                             emit_initial_champ_select(&fetch_client, &tx_init, true).await;
                         });
 
-                        let puuid_client = client.clone();
-                        let puuid_tx = channels.local_puuid_tx.clone();
+                        let id_client = client.clone();
+                        let id_tx = channels.local_identity_tx.clone();
                         tokio::spawn(async move {
-                            let resolved = puuid_client
-                                .get_current_summoner_puuid()
+                            let resolved = id_client
+                                .get_current_summoner_identity()
                                 .await
                                 .ok()
                                 .flatten();
-                            let _ = puuid_tx.send(resolved);
+                            let _ = id_tx.send(resolved);
                         });
 
                         self.active_lcu = Some(client);
+                        self.trigger_window_mode_probe(channels);
                     }
                     Err(err) => {
                         warn!(error = %err, "failed to initialize LcuClient");
@@ -511,13 +558,18 @@ impl CoordinatorState {
                     tokio::spawn(async move {
                         emit_initial_champ_select(&init_client, &tx, true).await;
                     });
-                    if self.local_puuid.is_none() {
-                        let puuid_tx = channels.local_puuid_tx.clone();
+                    if self.local_identity.is_none() {
+                        let id_tx = channels.local_identity_tx.clone();
                         tokio::spawn(async move {
-                            let resolved = client.get_current_summoner_puuid().await.ok().flatten();
-                            let _ = puuid_tx.send(resolved);
+                            let resolved = client
+                                .get_current_summoner_identity()
+                                .await
+                                .ok()
+                                .flatten();
+                            let _ = id_tx.send(resolved);
                         });
                     }
+                    self.trigger_window_mode_probe(channels);
                 }
             }
             LcuWsEvent::Disconnected => {
@@ -532,11 +584,15 @@ impl CoordinatorState {
             LcuWsEvent::GameflowPhase(phase) => {
                 debug!(%phase, "LCU gameflow phase changed");
                 if phase == "ChampSelect" {
+                    let entered = !self.in_champ_select;
                     self.in_champ_select = true;
                     self.live_match_started = false;
                     self.first_live_game_time = None;
                     self.clear_loading_screen();
                     self.clear_match_roster();
+                    if entered {
+                        self.trigger_window_mode_probe(channels);
+                    }
                     if self.last_champ_select.is_none() {
                         if let Some(client) = self.active_lcu.clone() {
                             let tx = channels.ws_event_tx.clone();
@@ -589,12 +645,16 @@ impl CoordinatorState {
                 }
             }
             LcuWsEvent::ChampSelectUpdated(raw_state) => {
+                let entered = !self.in_champ_select;
                 self.in_champ_select = true;
                 self.last_lcu_error = None;
                 self.live_match_started = false;
                 self.first_live_game_time = None;
                 self.clear_loading_screen();
                 self.clear_match_roster();
+                if entered {
+                    self.trigger_window_mode_probe(channels);
+                }
                 let state = self.normalize_champ_select(raw_state);
 
                 if let Some(local_slot) = state
@@ -1251,20 +1311,170 @@ impl CoordinatorState {
         }
     }
 
-    fn handle_local_puuid_resolved(&mut self, puuid: Option<String>) {
-        if let Some(p) = puuid.filter(|s| !s.is_empty()) {
-            let changed = self.local_puuid.as_deref() != Some(p.as_str());
-            self.local_puuid = Some(p);
-            if changed {
-                if self.loading_active && !self.live_match_started {
-                    if let Some(session) = self.loading_session.clone() {
+    fn handle_local_identity_resolved(&mut self, identity: Option<CurrentSummonerIdentity>) {
+        if let Some(id) = identity {
+            let puuid = (!id.puuid.is_empty()).then(|| id.puuid.clone());
+            self.local_identity = Some(id);
+            if let Some(p) = puuid {
+                let changed = self.local_puuid.as_deref() != Some(p.as_str());
+                self.local_puuid = Some(p);
+                if changed {
+                    if self.loading_active && !self.live_match_started {
+                        if let Some(session) = self.loading_session.clone() {
+                            let snapshot = self.build_loading_screen_snapshot(&session, None);
+                            let _ = self.event_tx.send(AppEvent::LoadingScreenUpdated(snapshot));
+                        }
+                    } else if let Some(session) = self.match_roster_session.clone() {
                         let snapshot = self.build_loading_screen_snapshot(&session, None);
-                        let _ = self.event_tx.send(AppEvent::LoadingScreenUpdated(snapshot));
+                        let _ = self.event_tx.send(AppEvent::MatchRosterUpdated(snapshot));
                     }
-                } else if let Some(session) = self.match_roster_session.clone() {
-                    let snapshot = self.build_loading_screen_snapshot(&session, None);
-                    let _ = self.event_tx.send(AppEvent::MatchRosterUpdated(snapshot));
                 }
+            }
+        }
+    }
+
+    fn trigger_window_mode_probe(&mut self, channels: &CoordinatorChannels) {
+        if self.window_mode_probe_in_flight {
+            return;
+        }
+        self.window_mode_probe_in_flight = true;
+        let lcu_client = self.active_lcu.clone();
+        let lcu_pids = self.snapshot.lcu_pids.clone();
+        let client_pids = self.snapshot.client_pids.clone();
+        let game_pid = self.snapshot.game_pid;
+        let tx = channels.window_mode_tx.clone();
+
+        tokio::spawn(async move {
+            let local_info = tokio::task::spawn_blocking(move || {
+                detect_local_game_window_mode(&lcu_pids, &client_pids, game_pid)
+            })
+            .await
+            .unwrap_or_default();
+
+            let lcu_raw = if let Some(client) = lcu_client {
+                client.get_game_settings_window_mode().await.ok().flatten()
+            } else {
+                None
+            };
+
+            let resolved = if let Some(raw) = lcu_raw {
+                GameWindowModeInfo {
+                    mode: window_mode_from_raw(raw),
+                    source: "lcu_game_settings".to_owned(),
+                    config_path: local_info.config_path,
+                }
+            } else {
+                local_info
+            };
+
+            let _ = tx.send(resolved);
+        });
+    }
+
+    fn handle_window_mode_resolved(&mut self, next: GameWindowModeInfo) {
+        self.window_mode_probe_in_flight = false;
+        let force_emit = std::mem::take(&mut self.window_mode_force_emit);
+        let changed = self.window_mode != next;
+        self.window_mode = next.clone();
+        if let Ok(mut guard) = self.shared.write() {
+            guard.window_mode = next.clone();
+        }
+        if changed || force_emit {
+            info!(
+                mode = ?next.mode,
+                source = %next.source,
+                has_config_path = next.config_path.is_some(),
+                "detected League game WindowMode"
+            );
+            let _ = self.event_tx.send(AppEvent::GameWindowModeUpdated(next));
+        }
+    }
+
+    fn handle_core_command(&mut self, cmd: CoreCommand, channels: &CoordinatorChannels) {
+        match cmd {
+            CoreCommand::RefreshWindowMode => {
+                self.window_mode_force_emit = true;
+                self.trigger_window_mode_probe(channels);
+            }
+            CoreCommand::SyncItemSet(req) => {
+                let Some(client) = self.active_lcu.clone() else {
+                    let _ = self.event_tx.send(AppEvent::ItemSetSyncCompleted(
+                        ItemSetSyncStatus {
+                            champion_id: req.champion_id,
+                            hero_name_zh: req.hero_name_zh,
+                            success: false,
+                            message: "未连接到 LOL 客户端 (LCU)".to_owned(),
+                        },
+                    ));
+                    return;
+                };
+
+                let cached_identity = self
+                    .local_identity
+                    .clone()
+                    .filter(|id| id.summoner_id > 0);
+                let result_tx = channels.item_set_result_tx.clone();
+                let id_tx = channels.local_identity_tx.clone();
+                tokio::spawn(async move {
+                    let identity = match cached_identity {
+                        Some(id) => id,
+                        None => match client.get_current_summoner_identity().await {
+                            Ok(Some(id)) => {
+                                let _ = id_tx.send(Some(id.clone()));
+                                id
+                            }
+                            Ok(None) => {
+                                let _ = result_tx.send(ItemSetSyncStatus {
+                                    champion_id: req.champion_id,
+                                    hero_name_zh: req.hero_name_zh,
+                                    success: false,
+                                    message: "未获取到当前召唤师信息".to_owned(),
+                                });
+                                return;
+                            }
+                            Err(err) => {
+                                warn!(error = %err, "failed to resolve current summoner identity for item set sync");
+                                let _ = result_tx.send(ItemSetSyncStatus {
+                                    champion_id: req.champion_id,
+                                    hero_name_zh: req.hero_name_zh,
+                                    success: false,
+                                    message: "读取召唤师信息失败".to_owned(),
+                                });
+                                return;
+                            }
+                        },
+                    };
+
+                    let status = match client.sync_hexrs_item_set(&identity, &req).await {
+                        Ok(()) => {
+                            info!(
+                                champion_id = req.champion_id,
+                                block_count = req.blocks.len(),
+                                "synchronized Hexrs item set to League client shop"
+                            );
+                            ItemSetSyncStatus {
+                                champion_id: req.champion_id,
+                                hero_name_zh: req.hero_name_zh,
+                                success: true,
+                                message: "已同步至游戏内商店".to_owned(),
+                            }
+                        }
+                        Err(err) => {
+                            warn!(
+                                error = %err,
+                                champion_id = req.champion_id,
+                                "failed to sync Hexrs item set to League client shop"
+                            );
+                            ItemSetSyncStatus {
+                                champion_id: req.champion_id,
+                                hero_name_zh: req.hero_name_zh,
+                                success: false,
+                                message: format!("同步失败: {err}"),
+                            }
+                        }
+                    };
+                    let _ = result_tx.send(status);
+                });
             }
         }
     }
@@ -1605,6 +1815,7 @@ fn compute_mode(in_game: bool, lcu_active: bool, in_champ_select: bool) -> AppMo
 async fn run_coordinator(
     event_tx: Sender<AppEvent>,
     mut shutdown_rx: watch::Receiver<bool>,
+    mut cmd_rx: mpsc::UnboundedReceiver<CoreCommand>,
     shared: Arc<RwLock<CoreSharedState>>,
 ) {
     let mut monitor = ProcessMonitor::new();
@@ -1624,7 +1835,11 @@ async fn run_coordinator(
         mpsc::unbounded_channel::<Option<GameflowSessionSnapshot>>();
     let (loading_ratings_tx, mut loading_ratings_rx) =
         mpsc::unbounded_channel::<Vec<(String, MatchFetchResult)>>();
-    let (local_puuid_tx, mut local_puuid_rx) = mpsc::unbounded_channel::<Option<String>>();
+    let (local_identity_tx, mut local_identity_rx) =
+        mpsc::unbounded_channel::<Option<CurrentSummonerIdentity>>();
+    let (window_mode_tx, mut window_mode_rx) = mpsc::unbounded_channel::<GameWindowModeInfo>();
+    let (item_set_result_tx, mut item_set_result_rx) =
+        mpsc::unbounded_channel::<ItemSetSyncStatus>();
     let (champ_poll_tx, mut champ_poll_rx) = mpsc::unbounded_channel::<ChampPollOutcome>();
     let (live_poll_tx, mut live_poll_rx) =
         mpsc::unbounded_channel::<Result<Option<LiveGameState>>>();
@@ -1636,14 +1851,17 @@ async fn run_coordinator(
         ratings_tx,
         loading_session_tx,
         loading_ratings_tx,
-        local_puuid_tx,
+        local_identity_tx,
+        window_mode_tx,
+        item_set_result_tx,
     };
 
     let mut state = CoordinatorState::new(event_tx.clone(), shared);
 
-    // Perform an immediate initial process poll so startup doesn't wait 1.5s.
+    // Perform an immediate initial process poll + WindowMode check so startup doesn't wait 1.5s.
     let initial_snapshot = monitor.poll();
     state.handle_process_snapshot(initial_snapshot, &channels);
+    state.trigger_window_mode_probe(&channels);
 
     let mut process_tick = interval(PROCESS_POLL_INTERVAL);
     process_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -1759,8 +1977,19 @@ async fn run_coordinator(
             Some(loading_ratings) = loading_ratings_rx.recv() => {
                 state.handle_loading_ratings_resolved(loading_ratings, &channels);
             }
-            Some(local_puuid) = local_puuid_rx.recv() => {
-                state.handle_local_puuid_resolved(local_puuid);
+            Some(local_identity) = local_identity_rx.recv() => {
+                state.handle_local_identity_resolved(local_identity);
+            }
+            Some(window_mode) = window_mode_rx.recv() => {
+                state.handle_window_mode_resolved(window_mode);
+            }
+            Some(item_set_status) = item_set_result_rx.recv() => {
+                let _ = state
+                    .event_tx
+                    .send(AppEvent::ItemSetSyncCompleted(item_set_status));
+            }
+            Some(cmd) = cmd_rx.recv() => {
+                state.handle_core_command(cmd, &channels);
             }
         }
     }
@@ -1822,7 +2051,9 @@ mod tests {
         let (ratings_tx, _ratings_rx) = mpsc::unbounded_channel();
         let (loading_session_tx, _loading_session_rx) = mpsc::unbounded_channel();
         let (loading_ratings_tx, _loading_ratings_rx) = mpsc::unbounded_channel();
-        let (local_puuid_tx, _local_puuid_rx) = mpsc::unbounded_channel();
+        let (local_identity_tx, _local_identity_rx) = mpsc::unbounded_channel();
+        let (window_mode_tx, _window_mode_rx) = mpsc::unbounded_channel();
+        let (item_set_result_tx, _item_set_result_rx) = mpsc::unbounded_channel();
         CoordinatorChannels {
             ws_event_tx,
             gameflow_tx,
@@ -1830,7 +2061,9 @@ mod tests {
             ratings_tx,
             loading_session_tx,
             loading_ratings_tx,
-            local_puuid_tx,
+            local_identity_tx,
+            window_mode_tx,
+            item_set_result_tx,
         }
     }
 

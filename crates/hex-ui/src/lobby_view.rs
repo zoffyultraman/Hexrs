@@ -1,7 +1,7 @@
 //! Champ Select GPUI sidebar rendering (`code_artifact.md` Section 3.1).
 
 use gpui::{div, prelude::*, px, AnyElement, Context, Div, FontWeight, SharedString};
-use hex_core::{AppMode, ChampSelectState, PremadeGroupSummary};
+use hex_core::{AppMode, ChampSelectState, ItemSetSyncStatus, PremadeGroupSummary};
 use hex_data::{
     AugmentEvaluation, BenchHighlight, DynamicBuildPlan, HeroPreview, HeroStats,
     SynergyRecommendation, TeamDiagnosis, TeamRecommendations,
@@ -56,6 +56,9 @@ pub fn render_lobby_sidebar(app: &HexrsApp, cx: &mut Context<HexrsApp>) -> Div {
                 .is_some_and(|s| s.needs_chinese_ocr_pack()),
             |root| root.child(render_ocr_warning_banner(cx)),
         )
+        .when(app.game_window_mode.is_fullscreen(), |root| {
+            root.child(render_fullscreen_warning_banner(cx))
+        })
         .child(
             div()
                 .id("lobby-sidebar-scroll")
@@ -70,6 +73,10 @@ pub fn render_lobby_sidebar(app: &HexrsApp, cx: &mut Context<HexrsApp>) -> Div {
                     active_hero_id,
                     expanded_hero_id,
                     selected_preview,
+                    app.auto_sync_item_sets,
+                    lcu_connected,
+                    app.item_set_sync_in_flight_hero_id,
+                    app.item_set_sync_status.as_ref(),
                     cx,
                 ))
                 .when(!premade_groups.is_empty(), |parent| {
@@ -164,6 +171,48 @@ fn render_ocr_warning_banner(cx: &mut Context<HexrsApp>) -> Div {
         .child(
             div()
                 .id("lobby-open-ocr-fix-btn")
+                .cursor_pointer()
+                .px_2()
+                .py(px(1.0))
+                .rounded(px(3.0))
+                .bg(theme::card_bg())
+                .border_1()
+                .border_color(theme::warning_border())
+                .hover(|s| s.bg(theme::card_elevated_bg()))
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::warning_text())
+                .child("查看修复")
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.open_diagnostics(cx);
+                })),
+        )
+}
+
+fn render_fullscreen_warning_banner(cx: &mut Context<HexrsApp>) -> Div {
+    div()
+        .px_3()
+        .py_1()
+        .bg(theme::warning_bg())
+        .border_b_1()
+        .border_color(theme::warning_border())
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::warning_text())
+                .child("⚠ 检测到独占全屏 · 局内覆盖层将被遮挡"),
+        )
+        .child(
+            div()
+                .id("lobby-open-fullscreen-fix-btn")
                 .cursor_pointer()
                 .px_2()
                 .py(px(1.0))
@@ -297,6 +346,10 @@ fn render_active_hero_section(
     active_hero_id: Option<i32>,
     expanded_hero_id: Option<i32>,
     selected_preview: Option<&HeroPreview>,
+    auto_sync_item_sets: bool,
+    lcu_connected: bool,
+    sync_in_flight_hero_id: Option<i32>,
+    sync_status: Option<&ItemSetSyncStatus>,
     cx: &mut Context<HexrsApp>,
 ) -> Div {
     let Some(hero) = current_hero else {
@@ -449,9 +502,86 @@ fn render_active_hero_section(
                     card.child(render_tag_row(&hero.tags))
                 }),
         )
+        .child(render_shop_sync_bar(
+            hero_id,
+            auto_sync_item_sets,
+            lcu_connected,
+            sync_in_flight_hero_id,
+            sync_status,
+            cx,
+        ))
         .when_some(preview_matches, |container, preview| {
             container.child(render_hero_preview_drawer(preview))
         })
+}
+
+fn render_shop_sync_bar(
+    hero_id: i32,
+    auto_sync_enabled: bool,
+    lcu_connected: bool,
+    sync_in_flight_hero_id: Option<i32>,
+    sync_status: Option<&ItemSetSyncStatus>,
+    cx: &mut Context<HexrsApp>,
+) -> Div {
+    let is_syncing = sync_in_flight_hero_id == Some(hero_id);
+    let current_status = sync_status.filter(|s| s.champion_id == hero_id);
+
+    let (status_text, status_color, btn_text) = if is_syncing {
+        ("正在同步商店出装方案…", theme::gold(), "同步中…")
+    } else if let Some(st) = current_status {
+        if st.success {
+            ("✓ 已同步至游戏内商店", theme::cyan(), "重新同步")
+        } else {
+            ("⚠ 商店出装同步失败", theme::warning_text(), "重试同步")
+        }
+    } else if !lcu_connected {
+        ("游戏内商店出装 (待连接客户端)", theme::text_muted(), "同步商店")
+    } else if auto_sync_enabled {
+        ("准备自动同步商店出装…", theme::text_muted(), "立即同步")
+    } else {
+        ("自动同步已关闭", theme::text_muted(), "手动同步")
+    };
+
+    div()
+        .px_2()
+        .py(px(4.0))
+        .rounded(px(4.0))
+        .bg(theme::card_bg())
+        .border_1()
+        .border_color(theme::border_subtle())
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(status_color)
+                .child(status_text),
+        )
+        .child(
+            div()
+                .id(SharedString::from(format!("sync-shop-item-set-{hero_id}")))
+                .cursor_pointer()
+                .px_2()
+                .py(px(1.5))
+                .rounded(px(3.0))
+                .bg(theme::gold_dim())
+                .border_1()
+                .border_color(theme::border_gold())
+                .hover(|s| s.bg(theme::bg_highlight()))
+                .text_size(px(10.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::gold())
+                .child(btn_text)
+                .on_click(cx.listener(move |this, _event, _window, cx| {
+                    this.trigger_item_set_sync(hero_id, true, cx);
+                })),
+        )
 }
 
 fn render_premade_summary_section(groups: &[PremadeGroupSummary]) -> Div {

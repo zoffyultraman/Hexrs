@@ -470,6 +470,76 @@ pub struct LoadingScreenSnapshot {
     pub team_two_ratings: TeamRatingsSnapshot,
 }
 
+/// One item category block for LCU in-game shop item set synchronization.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ItemSetBlockInput {
+    pub title: String,
+    pub item_ids: Vec<i32>,
+}
+
+/// Request payload to synchronize a champion's Hexrs build into the native League shop item sets.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ItemSetSyncRequest {
+    pub champion_id: i32,
+    pub hero_name_zh: String,
+    pub title: String,
+    pub blocks: Vec<ItemSetBlockInput>,
+}
+
+/// Result emitted back to the UI after syncing a shop item set through LCU.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ItemSetSyncStatus {
+    pub champion_id: i32,
+    pub hero_name_zh: String,
+    pub success: bool,
+    pub message: String,
+}
+
+/// Detected League in-game display window mode (`game.cfg` / LCU `General.WindowMode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum GameWindowMode {
+    /// `WindowMode == 0`: Exclusive Fullscreen (Windows DWM hides desktop overlays).
+    Fullscreen,
+    /// `WindowMode == 1` or `2`: Windowed / Borderless (compatible with DWM overlays).
+    NonFullscreen(u8),
+    /// Config file / LCU setting not located yet.
+    #[default]
+    Unknown,
+}
+
+impl GameWindowMode {
+    /// Returns `true` when exclusive fullscreen (`WindowMode == 0`) is explicitly detected.
+    pub const fn is_fullscreen(self) -> bool {
+        matches!(self, Self::Fullscreen)
+    }
+
+    /// Returns the raw numeric `WindowMode` value if known (`0`, `1`, or `2`).
+    pub const fn raw_value(self) -> Option<u8> {
+        match self {
+            Self::Fullscreen => Some(0),
+            Self::NonFullscreen(v) => Some(v),
+            Self::Unknown => None,
+        }
+    }
+}
+
+/// Diagnostic snapshot of the League client's configured display window mode (zero PII).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct GameWindowModeInfo {
+    pub mode: GameWindowMode,
+    /// Origin of detection (`"lcu_game_settings"`, `"game_cfg"`, or `"unavailable"`).
+    pub source: String,
+    /// Local path to `game.cfg` when located (for quick access in diagnostics).
+    pub config_path: Option<String>,
+}
+
+impl GameWindowModeInfo {
+    /// Returns `true` when exclusive fullscreen is detected.
+    pub const fn is_fullscreen(&self) -> bool {
+        self.mode.is_fullscreen()
+    }
+}
+
 /// Core events streamed from `hex-core` (and `hex-vision`) to the UI layer.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum AppEvent {
@@ -500,4 +570,6 @@ pub enum AppEvent {
     },
     AugmentOfferCleared,
     LcuConnectionChanged(bool),
+    ItemSetSyncCompleted(ItemSetSyncStatus),
+    GameWindowModeUpdated(GameWindowModeInfo),
 }

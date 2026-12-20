@@ -12,6 +12,7 @@ use crate::win32::OverlayCorner;
 pub enum TrayAction {
     ToggleOverlay,
     ToggleOverlayCorner,
+    ToggleItemSetSync,
     ToggleDiagnostics,
     OpenDiagnostics,
     CheckAppUpdate,
@@ -31,14 +32,18 @@ pub struct TrayController {
     status_item: MenuItem,
     version_item: MenuItem,
     ocr_status_item: MenuItem,
+    window_mode_status_item: MenuItem,
     toggle_overlay_item: CheckMenuItem,
     toggle_corner_item: MenuItem,
+    toggle_item_set_sync_item: CheckMenuItem,
     toggle_diagnostics_item: CheckMenuItem,
     toggle_telemetry_item: CheckMenuItem,
     version_item_id: MenuId,
     ocr_status_item_id: MenuId,
+    window_mode_status_item_id: MenuId,
     toggle_overlay_id: MenuId,
     toggle_corner_id: MenuId,
+    toggle_item_set_sync_id: MenuId,
     toggle_diagnostics_id: MenuId,
     toggle_telemetry_id: MenuId,
     check_app_update_id: MenuId,
@@ -57,8 +62,11 @@ impl TrayController {
         let status_item = MenuItem::new("状态: 休眠中", false, None);
         let version_item = MenuItem::new(format!("版本: {app_version}"), false, None);
         let ocr_status_item = MenuItem::new("OCR: 检测中…", false, None);
+        let window_mode_status_item = MenuItem::new("显示模式: 检测中…", false, None);
         let toggle_overlay_item = CheckMenuItem::new("显示悬浮窗", true, true, None);
         let toggle_corner_item = MenuItem::new("局内位置: 左上角 (点击切右上角)", true, None);
+        let toggle_item_set_sync_item =
+            CheckMenuItem::new("自动同步商店出装方案", true, true, None);
         let toggle_diagnostics_item = CheckMenuItem::new("显示诊断面板", true, false, None);
         let toggle_telemetry_item = CheckMenuItem::new("匿名众包战绩上报", true, true, None);
         let check_app_update_item = MenuItem::new("检查软件版本更新", true, None);
@@ -81,12 +89,16 @@ impl TrayController {
             .context("failed to append version tray item")?;
         menu.append(&ocr_status_item)
             .context("failed to append ocr-status tray item")?;
+        menu.append(&window_mode_status_item)
+            .context("failed to append window-mode-status tray item")?;
         menu.append(&sep1)
             .context("failed to append separator")?;
         menu.append(&toggle_overlay_item)
             .context("failed to append overlay toggle item")?;
         menu.append(&toggle_corner_item)
             .context("failed to append corner toggle item")?;
+        menu.append(&toggle_item_set_sync_item)
+            .context("failed to append item-set-sync toggle item")?;
         menu.append(&toggle_diagnostics_item)
             .context("failed to append diagnostics toggle item")?;
         menu.append(&toggle_telemetry_item)
@@ -108,8 +120,10 @@ impl TrayController {
 
         let version_item_id = version_item.id().clone();
         let ocr_status_item_id = ocr_status_item.id().clone();
+        let window_mode_status_item_id = window_mode_status_item.id().clone();
         let toggle_overlay_id = toggle_overlay_item.id().clone();
         let toggle_corner_id = toggle_corner_item.id().clone();
+        let toggle_item_set_sync_id = toggle_item_set_sync_item.id().clone();
         let toggle_diagnostics_id = toggle_diagnostics_item.id().clone();
         let toggle_telemetry_id = toggle_telemetry_item.id().clone();
         let check_app_update_id = check_app_update_item.id().clone();
@@ -134,14 +148,18 @@ impl TrayController {
             status_item,
             version_item,
             ocr_status_item,
+            window_mode_status_item,
             toggle_overlay_item,
             toggle_corner_item,
+            toggle_item_set_sync_item,
             toggle_diagnostics_item,
             toggle_telemetry_item,
             version_item_id,
             ocr_status_item_id,
+            window_mode_status_item_id,
             toggle_overlay_id,
             toggle_corner_id,
+            toggle_item_set_sync_id,
             toggle_diagnostics_id,
             toggle_telemetry_id,
             check_app_update_id,
@@ -160,12 +178,14 @@ impl TrayController {
             let id = event.id;
             if id == self.version_item_id {
                 actions.push(TrayAction::OpenReleasePage);
-            } else if id == self.ocr_status_item_id {
+            } else if id == self.ocr_status_item_id || id == self.window_mode_status_item_id {
                 actions.push(TrayAction::OpenDiagnostics);
             } else if id == self.toggle_overlay_id {
                 actions.push(TrayAction::ToggleOverlay);
             } else if id == self.toggle_corner_id {
                 actions.push(TrayAction::ToggleOverlayCorner);
+            } else if id == self.toggle_item_set_sync_id {
+                actions.push(TrayAction::ToggleItemSetSync);
             } else if id == self.toggle_diagnostics_id {
                 actions.push(TrayAction::ToggleDiagnostics);
             } else if id == self.toggle_telemetry_id {
@@ -209,6 +229,17 @@ impl TrayController {
     pub fn update_ocr_status(&self, label: &str, clickable: bool) {
         self.ocr_status_item.set_text(label);
         self.ocr_status_item.set_enabled(clickable);
+    }
+
+    /// Updates the detected League display window mode status menu item.
+    pub fn update_window_mode_status(&self, label: &str, clickable: bool) {
+        self.window_mode_status_item.set_text(label);
+        self.window_mode_status_item.set_enabled(clickable);
+    }
+
+    /// Returns whether automatic in-game shop item set synchronization is checked.
+    pub fn is_item_set_sync_checked(&self) -> bool {
+        self.toggle_item_set_sync_item.is_checked()
     }
 
     /// Updates the in-game corner menu label cleanly when flipped between TopLeft and TopRight.

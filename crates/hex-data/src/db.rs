@@ -20,7 +20,8 @@ use tracing::info;
 use crate::schema::init_schema;
 use crate::seed::{lookup_item_name_zh, populate_seed_data};
 use crate::situational::{
-    adapt_build_for_situation, analyze_match_threats, OwnHeroContext, SituationalEnemyInput,
+    adapt_build_for_situation, analyze_match_threats, build_counter_item_pool_for_hero,
+    OwnHeroContext, SituationalEnemyInput,
 };
 
 const SYNERGY_LIFT_THRESHOLD: f64 = 1.15;
@@ -983,6 +984,108 @@ impl MetaEngine {
 
         let profile = analyze_match_threats(&enemy_inputs);
         adapt_build_for_situation(base, &own_ctx, owned_item_ids, &profile)
+    }
+
+    /// Builds an LCU native in-game shop item set payload for `hero_id` containing the primary
+    /// 6-item build, optional secondary playstyle build, and archetype-matched situational counters.
+    pub fn build_shop_item_set_request(
+        &self,
+        hero_id: i32,
+        owned_aug_ids: &[i32],
+    ) -> Option<hex_core::ItemSetSyncRequest> {
+        if hero_id <= 0 {
+            return None;
+        }
+        let hero_stats = self.get_hero_stats(hero_id);
+        let hero_name_zh = hero_stats
+            .as_ref()
+            .map(|s| s.name_zh.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("英雄#{hero_id}"));
+
+        let primary = self.get_dynamic_build_or_fallback(Some(hero_id), owned_aug_ids, &[]);
+        let primary_ids: Vec<i32> = primary
+            .items
+            .iter()
+            .take(6)
+            .map(|it| it.id)
+            .filter(|&id| id > 0)
+            .collect();
+        if primary_ids.is_empty() {
+            return None;
+        }
+
+        let mut blocks = Vec::new();
+        let primary_block_title = if primary.playstyle_tag.is_empty() {
+            "核心推荐出装".to_owned()
+        } else {
+            format!("核心推荐出装 · {}", primary.playstyle_tag)
+        };
+        blocks.push(hex_core::ItemSetBlockInput {
+            title: primary_block_title,
+            item_ids: primary_ids,
+        });
+
+        let own_attr = self
+            .conn
+            .lock()
+            .ok()
+            .and_then(|conn| query_hero_attributes(&conn, hero_id));
+        let own_ctx = OwnHeroContext {
+            hero_id: Some(hero_id),
+            ad_weight: own_attr.map(|a| a.ad_weight).unwrap_or(0.5),
+            ap_weight: own_attr.map(|a| a.ap_weight).unwrap_or(0.5),
+            tank_score: own_attr.map(|a| a.tank_score).unwrap_or(0.25),
+            cc_score: own_attr.map(|a| a.cc_score).unwrap_or(0.25),
+            playstyle_tag: primary.playstyle_tag.clone(),
+        };
+        let counter_pool = build_counter_item_pool_for_hero(&own_ctx, &primary);
+        if !counter_pool.is_empty() {
+            blocks.push(hex_core::ItemSetBlockInput {
+                title: "局势对策备选 (重伤 / 破盾 / 抗AP / 抗AD)".to_owned(),
+                item_ids: counter_pool,
+            });
+        }
+
+        if let Some(preview) = self.get_hero_preview(hero_id) {
+            if let Some(alt) = preview
+                .core_builds
+                .into_iter()
+                .find(|b| b.playstyle_tag != primary.playstyle_tag && !b.items.is_empty())
+            {
+                let alt_ids: Vec<i32> = alt
+                    .items
+                    .iter()
+                    .take(6)
+                    .map(|it| it.id)
+                    .filter(|&id| id > 0)
+                    .collect();
+                if !alt_ids.is_empty() {
+                    let alt_title = if alt.playstyle_tag.is_empty() {
+                        "备选出装流派".to_owned()
+                    } else {
+                        format!("备选流派 · {}", alt.playstyle_tag)
+                    };
+                    blocks.push(hex_core::ItemSetBlockInput {
+                        title: alt_title,
+                        item_ids: alt_ids,
+                    });
+                }
+            }
+        }
+
+        let set_title = if primary.playstyle_tag.is_empty() {
+            format!("[Hexrs] {hero_name_zh}")
+        } else {
+            format!("[Hexrs] {hero_name_zh} · {}", primary.playstyle_tag)
+        };
+
+        Some(hex_core::ItemSetSyncRequest {
+            champion_id: hero_id,
+            hero_name_zh,
+            title: set_title,
+            blocks,
+        })
     }
 }
 

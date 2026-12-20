@@ -7,9 +7,12 @@ use std::fmt;
 use std::fs::OpenOptions;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 use tracing::{debug, info};
+
+use crate::models::{GameWindowMode, GameWindowModeInfo};
 
 const LCU_PROCESS_NAMES: &[&str] = &["LeagueClientUx.exe", "LeagueClientUx"];
 const CLIENT_PROCESS_NAMES: &[&str] = &["LeagueClient.exe", "LeagueClient"];
@@ -692,6 +695,164 @@ fn query_registry_install_paths() -> Vec<PathBuf> {
     Vec::new()
 }
 
+/// Parses `[General] WindowMode=<0|1|2>` from League of Legends `game.cfg` contents.
+pub fn parse_game_cfg_window_mode(contents: &str) -> Option<u8> {
+    let mut in_general = false;
+    for raw_line in contents.lines() {
+        let line = raw_line.trim().trim_start_matches('\u{feff}');
+        if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let section = line[1..line.len() - 1].trim();
+            in_general = section.eq_ignore_ascii_case("General");
+            continue;
+        }
+        if !in_general {
+            continue;
+        }
+        if let Some((key, val)) = line.split_once('=') {
+            if key.trim().eq_ignore_ascii_case("WindowMode") {
+                let cleaned = val
+                    .split(|c| c == ';' || c == '#')
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                if let Ok(parsed) = cleaned.parse::<u8>() {
+                    return Some(parsed);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Maps raw League `WindowMode` integer (`0` = Fullscreen, `1`/`2` = Windowed/Borderless) into `GameWindowMode`.
+pub fn window_mode_from_raw(raw: u8) -> GameWindowMode {
+    match raw {
+        0 => GameWindowMode::Fullscreen,
+        1 | 2 => GameWindowMode::NonFullscreen(raw),
+        _ => GameWindowMode::Unknown,
+    }
+}
+
+fn push_game_cfg_candidates_from_dir(dir: &Path, out: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>) {
+    let mut push = |p: PathBuf| {
+        if seen.insert(p.clone()) {
+            out.push(p);
+        }
+    };
+    push(dir.join("Config").join("game.cfg"));
+    push(dir.join("Game").join("Config").join("game.cfg"));
+    if let Some(parent) = dir.parent() {
+        push(parent.join("Config").join("game.cfg"));
+        push(parent.join("Game").join("Config").join("game.cfg"));
+        if let Some(grand) = parent.parent() {
+            push(grand.join("Game").join("Config").join("game.cfg"));
+            push(grand.join("Config").join("game.cfg"));
+        }
+    }
+}
+
+/// Locates League of Legends `game.cfg` via running process paths, registry keys, and standard install paths
+/// and reads `[General] WindowMode` without modifying any files.
+pub fn detect_local_game_window_mode(
+    lcu_pids: &[u32],
+    client_pids: &[u32],
+    game_pid: Option<u32>,
+) -> GameWindowModeInfo {
+    let mut primary_candidates: Vec<PathBuf> = Vec::new();
+    let mut fallback_candidates: Vec<PathBuf> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+
+    for pid in game_pid
+        .into_iter()
+        .chain(lcu_pids.iter().copied())
+        .chain(client_pids.iter().copied())
+    {
+        if let Some(exe) = query_process_image_path_limited(pid) {
+            if let Some(dir) = exe.parent() {
+                push_game_cfg_candidates_from_dir(dir, &mut primary_candidates, &mut seen);
+            }
+        }
+    }
+
+    for install_dir in query_registry_install_paths() {
+        push_game_cfg_candidates_from_dir(&install_dir, &mut fallback_candidates, &mut seen);
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        for drive in 'C'..='Z' {
+            let root = format!("{drive}:\\");
+            let root_path = Path::new(&root);
+            if !root_path.exists() {
+                continue;
+            }
+            for rel in [
+                r"WeGameApps\英雄联盟\Game\Config\game.cfg",
+                r"WeGameApps\英雄联盟\Config\game.cfg",
+                r"英雄联盟\Game\Config\game.cfg",
+                r"英雄联盟\Config\game.cfg",
+                r"Riot Games\League of Legends\Config\game.cfg",
+                r"Program Files\Riot Games\League of Legends\Config\game.cfg",
+                r"Program Files (x86)\WeGameApps\英雄联盟\Game\Config\game.cfg",
+                r"Games\WeGameApps\英雄联盟\Game\Config\game.cfg",
+                r"Program Files\Tencent Games\英雄联盟\Game\Config\game.cfg",
+            ] {
+                let candidate = root_path.join(rel);
+                if seen.insert(candidate.clone()) {
+                    fallback_candidates.push(candidate);
+                }
+            }
+        }
+    }
+
+    for path in primary_candidates {
+        if let Ok(contents) = read_lockfile_shared(&path) {
+            if let Some(raw) = parse_game_cfg_window_mode(&contents) {
+                return GameWindowModeInfo {
+                    mode: window_mode_from_raw(raw),
+                    source: "game_cfg".to_owned(),
+                    config_path: Some(path.display().to_string()),
+                };
+            }
+        }
+    }
+
+    let mut best_fallback: Option<(SystemTime, PathBuf, u8)> = None;
+    for path in fallback_candidates {
+        if let Ok(contents) = read_lockfile_shared(&path) {
+            if let Some(raw) = parse_game_cfg_window_mode(&contents) {
+                let mtime = std::fs::metadata(&path)
+                    .and_then(|m| m.modified())
+                    .unwrap_or(SystemTime::UNIX_EPOCH);
+                let replace = best_fallback
+                    .as_ref()
+                    .map(|(best_t, _, _)| mtime > *best_t)
+                    .unwrap_or(true);
+                if replace {
+                    best_fallback = Some((mtime, path, raw));
+                }
+            }
+        }
+    }
+
+    if let Some((_, path, raw)) = best_fallback {
+        return GameWindowModeInfo {
+            mode: window_mode_from_raw(raw),
+            source: "game_cfg".to_owned(),
+            config_path: Some(path.display().to_string()),
+        };
+    }
+
+    GameWindowModeInfo {
+        mode: GameWindowMode::Unknown,
+        source: "unavailable".to_owned(),
+        config_path: None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -723,5 +884,19 @@ mod tests {
                 Some("EUW1".to_owned()),
             ))
         );
+    }
+
+    #[test]
+    fn parses_game_cfg_window_mode_only_under_general_section() {
+        let cfg = "\u{feff}[HUD]\r\nWindowMode=2\r\n[General]\r\nWidth=2560\r\nWindowMode = 0 ; fullscreen\r\nHeight=1440\r\n";
+        assert_eq!(parse_game_cfg_window_mode(cfg), Some(0));
+        assert_eq!(window_mode_from_raw(0), GameWindowMode::Fullscreen);
+
+        let borderless = "[General]\nWindowMode=2\n";
+        assert_eq!(parse_game_cfg_window_mode(borderless), Some(2));
+        assert_eq!(window_mode_from_raw(2), GameWindowMode::NonFullscreen(2));
+
+        let missing = "[Performance]\nShadowsEnabled=1\n";
+        assert_eq!(parse_game_cfg_window_mode(missing), None);
     }
 }

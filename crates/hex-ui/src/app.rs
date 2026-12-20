@@ -9,8 +9,9 @@ use crossbeam_channel::{unbounded, Receiver, Sender};
 use gpui::{div, prelude::*, px, Context, Div, FontWeight, Render, Rgba, Window};
 use hex_core::{
     AppEvent, AppMode, AugmentOfferLayout, ChampSelectState, CoreDiagnostics, CoreHandle,
-    HeroTier, LiveGameState, LivePlayerEntry, LoadingPlayerSlot, LoadingScreenSnapshot,
-    LoadingTeamSide, PremadeGroupSummary, RatingTitlesConfig, RoiManifest, SummonerRatingStatus,
+    GameWindowMode, GameWindowModeInfo, HeroTier, ItemSetSyncStatus, LiveGameState,
+    LivePlayerEntry, LoadingPlayerSlot, LoadingScreenSnapshot, LoadingTeamSide,
+    PremadeGroupSummary, RatingTitlesConfig, RoiManifest, SummonerRatingStatus,
     SummonerRatingSummary, TeamRatingsSnapshot,
 };
 use hex_data::{
@@ -138,6 +139,11 @@ pub struct HexrsApp {
     ocr_probe_rx: Receiver<OcrEnvironmentStatus>,
     ocr_probe_in_flight: bool,
     ocr_cmd_copied: bool,
+    pub auto_sync_item_sets: bool,
+    pub item_set_sync_in_flight_hero_id: Option<i32>,
+    last_synced_item_set_hero_id: Option<i32>,
+    pub item_set_sync_status: Option<ItemSetSyncStatus>,
+    pub game_window_mode: GameWindowModeInfo,
     reporter: EogReporter,
     core_handle: CoreHandle,
     vision: VisionController,
@@ -231,9 +237,12 @@ impl HexrsApp {
 
         let mode = core_handle.current_mode();
         let lcu_connected = core_handle.is_lcu_connected();
+        let initial_window_mode = core_handle.window_mode();
         if let Some(ref tray_ctrl) = tray {
             tray_ctrl.update_status(mode);
             tray_ctrl.update_corner_label(OverlayCorner::default());
+            let (wm_label, wm_click) = format_window_mode_tray_label(&initial_window_mode);
+            tray_ctrl.update_window_mode_status(wm_label, wm_click);
         }
 
         let titles_path = rating_titles_path();
@@ -303,6 +312,11 @@ impl HexrsApp {
             ocr_probe_rx,
             ocr_probe_in_flight: true,
             ocr_cmd_copied: false,
+            auto_sync_item_sets: true,
+            item_set_sync_in_flight_hero_id: None,
+            last_synced_item_set_hero_id: None,
+            item_set_sync_status: None,
+            game_window_mode: initial_window_mode,
             reporter,
             core_handle,
             vision,
@@ -505,6 +519,23 @@ impl HexrsApp {
                         }
                         info!(corner = ?self.overlay_corner, "in-game corner HUD position toggled");
                         self.reset_window_sync_cache();
+                        dirty = true;
+                    }
+                    TrayAction::ToggleItemSetSync => {
+                        self.auto_sync_item_sets = self
+                            .tray
+                            .as_ref()
+                            .map(TrayController::is_item_set_sync_checked)
+                            .unwrap_or(!self.auto_sync_item_sets);
+                        info!(
+                            enabled = self.auto_sync_item_sets,
+                            "automatic shop item set sync toggled via tray"
+                        );
+                        if self.auto_sync_item_sets {
+                            if let Some(hero_id) = self.active_champ_select_hero_id {
+                                self.maybe_auto_sync_item_set(hero_id);
+                            }
+                        }
                         dirty = true;
                     }
                     TrayAction::ToggleDiagnostics => {
@@ -849,6 +880,75 @@ impl HexrsApp {
             }
             Err(err) => {
                 warn!(error = %err, "failed to copy OCR install command to clipboard");
+            }
+        }
+    }
+
+    /// Manually or automatically dispatches an LCU shop item set sync for `hero_id`.
+    pub fn trigger_item_set_sync(&mut self, hero_id: i32, force: bool, cx: &mut Context<Self>) {
+        if self.dispatch_item_set_sync(hero_id, force) {
+            cx.notify();
+        }
+    }
+
+    fn maybe_auto_sync_item_set(&mut self, hero_id: i32) {
+        let _ = self.dispatch_item_set_sync(hero_id, false);
+    }
+
+    fn dispatch_item_set_sync(&mut self, hero_id: i32, force: bool) -> bool {
+        if hero_id <= 0 {
+            return false;
+        }
+        if !force {
+            if !self.auto_sync_item_sets || !self.lcu_connected {
+                return false;
+            }
+            if self.last_synced_item_set_hero_id == Some(hero_id)
+                || self.item_set_sync_in_flight_hero_id == Some(hero_id)
+            {
+                return false;
+            }
+        } else if self.item_set_sync_in_flight_hero_id == Some(hero_id) {
+            return false;
+        }
+
+        let Some(meta) = self.meta.as_ref() else {
+            return false;
+        };
+        let Some(req) = meta.build_shop_item_set_request(hero_id, &self.owned_augment_ids) else {
+            return false;
+        };
+
+        self.item_set_sync_in_flight_hero_id = Some(hero_id);
+        self.core_handle.sync_item_set(req);
+        true
+    }
+
+    fn apply_game_window_mode(&mut self, info: GameWindowModeInfo) {
+        let (label, clickable) = format_window_mode_tray_label(&info);
+        if let Some(ref tray_ctrl) = self.tray {
+            tray_ctrl.update_window_mode_status(label, clickable);
+        }
+        self.game_window_mode = info;
+    }
+
+    /// Triggers an immediate background re-check of League's `WindowMode` (`game.cfg` + LCU).
+    pub fn trigger_window_mode_refresh(&mut self, cx: &mut Context<Self>) {
+        if let Some(ref tray_ctrl) = self.tray {
+            tray_ctrl.update_window_mode_status("显示模式: 检测中…", false);
+        }
+        self.core_handle.refresh_window_mode();
+        info!("manual League WindowMode probe requested");
+        cx.notify();
+    }
+
+    /// Opens the folder containing the detected League `game.cfg` in Windows Explorer.
+    pub fn open_game_config_directory(&self) {
+        if let Some(ref raw_path) = self.game_window_mode.config_path {
+            let path = std::path::Path::new(raw_path);
+            let target = path.parent().unwrap_or(path);
+            if let Err(err) = win32::open_data_directory(target) {
+                warn!(error = %err, "failed to open League game config directory");
             }
         }
     }
@@ -1886,9 +1986,15 @@ impl HexrsApp {
             }
             AppEvent::LcuConnectionChanged(connected) => {
                 self.lcu_connected = connected;
-                if !connected {
+                if connected {
+                    if let Some(hero_id) = self.active_champ_select_hero_id {
+                        self.maybe_auto_sync_item_set(hero_id);
+                    }
+                } else {
                     self.champ_select = None;
                     self.active_champ_select_hero_id = None;
+                    self.last_synced_item_set_hero_id = None;
+                    self.item_set_sync_in_flight_hero_id = None;
                     self.team_hero_stats.clear();
                     self.team_ratings = None;
                     self.bench_highlights.clear();
@@ -2103,6 +2209,18 @@ impl HexrsApp {
                 if self.telemetry_enabled {
                     self.reporter.submit_async(eog);
                 }
+            }
+            AppEvent::ItemSetSyncCompleted(status) => {
+                if self.item_set_sync_in_flight_hero_id == Some(status.champion_id) {
+                    self.item_set_sync_in_flight_hero_id = None;
+                }
+                if status.success {
+                    self.last_synced_item_set_hero_id = Some(status.champion_id);
+                }
+                self.item_set_sync_status = Some(status);
+            }
+            AppEvent::GameWindowModeUpdated(info) => {
+                self.apply_game_window_mode(info);
             }
         }
     }
@@ -2398,6 +2516,9 @@ impl HexrsApp {
             if let Some(hero_id) = self.expanded_hero_id {
                 self.selected_preview = meta.get_hero_preview(hero_id);
             }
+        }
+        if active_hero_id > 0 {
+            self.maybe_auto_sync_item_set(active_hero_id);
         }
     }
 
@@ -2862,6 +2983,36 @@ fn render_diagnostics_panel(app: &HexrsApp, cx: &mut Context<HexrsApp>) -> Div {
     } else {
         "重新检测 OCR"
     };
+    let (window_mode_label, window_mode_color) = match app.game_window_mode.mode {
+        GameWindowMode::Fullscreen => (
+            "⚠ 独占全屏 (WindowMode=0 · 会遮挡覆盖层)".to_owned(),
+            theme::warning_text(),
+        ),
+        GameWindowMode::NonFullscreen(raw) => (
+            format!("兼容覆盖层 (WindowMode={raw} · 非全屏)"),
+            theme::cyan(),
+        ),
+        GameWindowMode::Unknown => (
+            "未检测到配置 (启动客户端后自动检测)".to_owned(),
+            theme::text_muted(),
+        ),
+    };
+    let is_fullscreen_mode = app.game_window_mode.is_fullscreen();
+    let has_game_config_path = app.game_window_mode.config_path.is_some();
+
+    let (item_set_label, item_set_color) = if let Some(hid) = app.item_set_sync_in_flight_hero_id {
+        (format!("正在同步 (英雄 #{hid})…"), theme::gold())
+    } else if let Some(ref st) = app.item_set_sync_status {
+        if st.success {
+            (format!("已同步 · {}", st.hero_name_zh), theme::cyan())
+        } else {
+            (st.message.clone(), theme::warning_text())
+        }
+    } else if app.auto_sync_item_sets {
+        ("已开启 (选人时自动写入商店)".to_owned(), theme::text_secondary())
+    } else {
+        ("已关闭 (可在托盘菜单重新开启)".to_owned(), theme::text_muted())
+    };
 
     div()
         .size_full()
@@ -3002,6 +3153,16 @@ fn render_diagnostics_panel(app: &HexrsApp, cx: &mut Context<HexrsApp>) -> Div {
                             ocr_engine_color,
                         ))
                         .child(diag_row("已装 OCR 语言", ocr_langs_label))
+                        .child(diag_row_colored(
+                            "游戏显示模式",
+                            window_mode_label,
+                            window_mode_color,
+                        ))
+                        .child(diag_row_colored(
+                            "商店出装同步",
+                            item_set_label,
+                            item_set_color,
+                        ))
                         .child(diag_row_colored(
                             "当前权限",
                             if diag.is_elevated {
@@ -3171,6 +3332,89 @@ fn render_diagnostics_panel(app: &HexrsApp, cx: &mut Context<HexrsApp>) -> Div {
                                                     .on_click(cx.listener(
                                                         |this, _event, _window, cx| {
                                                             this.trigger_ocr_probe(cx);
+                                                        },
+                                                    )),
+                                            ),
+                                    ),
+                            )
+                        })
+                        .when(is_fullscreen_mode, |card| {
+                            card.child(
+                                div()
+                                    .mt_1()
+                                    .p_2()
+                                    .rounded(px(3.0))
+                                    .bg(theme::warning_bg())
+                                    .border_1()
+                                    .border_color(theme::warning_border())
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(theme::warning_text())
+                                            .child("⚠ 检测到游戏设置为「独占全屏」"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::text_primary())
+                                            .child("独占全屏 (WindowMode=0) 会绕过系统桌面合成，导致局内出装窗、选牌评分条和 Tab 战绩被游戏遮挡。请在 LOL 局内「设置 → 视频 → 窗口模式」切为「无边框」后点击下方重新检测；切换前，已同步的 [Hexrs] 商店装备方案仍可在游戏内商店正常使用。"),
+                                    )
+                                    .child(
+                                        div()
+                                            .mt_1()
+                                            .flex()
+                                            .gap_2()
+                                            .when(has_game_config_path, |row| {
+                                                row.child(
+                                                    div()
+                                                        .id("open-game-cfg-dir-btn")
+                                                        .flex_1()
+                                                        .cursor_pointer()
+                                                        .px_2()
+                                                        .py_1()
+                                                        .rounded(px(3.0))
+                                                        .bg(theme::card_elevated_bg())
+                                                        .border_1()
+                                                        .border_color(theme::warning_border())
+                                                        .hover(|s| s.bg(theme::bg_highlight()))
+                                                        .flex()
+                                                        .justify_center()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(theme::warning_text())
+                                                        .child("打开配置目录")
+                                                        .on_click(cx.listener(
+                                                            |this, _event, _window, _cx| {
+                                                                this.open_game_config_directory();
+                                                            },
+                                                        )),
+                                                )
+                                            })
+                                            .child(
+                                                div()
+                                                    .id("reprobe-window-mode-btn")
+                                                    .flex_1()
+                                                    .cursor_pointer()
+                                                    .px_2()
+                                                    .py_1()
+                                                    .rounded(px(3.0))
+                                                    .bg(theme::cyan_dim())
+                                                    .border_1()
+                                                    .border_color(theme::border_cyan())
+                                                    .hover(|s| s.bg(theme::card_elevated_bg()))
+                                                    .flex()
+                                                    .justify_center()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme::cyan())
+                                                    .child("重新检测显示模式")
+                                                    .on_click(cx.listener(
+                                                        |this, _event, _window, cx| {
+                                                            this.trigger_window_mode_refresh(cx);
                                                         },
                                                     )),
                                             ),
@@ -3491,6 +3735,14 @@ fn diag_row_colored(label: &str, value: String, value_color: Rgba) -> Div {
                 .text_color(value_color)
                 .child(value),
         )
+}
+
+fn format_window_mode_tray_label(info: &GameWindowModeInfo) -> (&'static str, bool) {
+    match info.mode {
+        GameWindowMode::Fullscreen => ("⚠ 显示模式: 独占全屏 (点击查看修复)", true),
+        GameWindowMode::NonFullscreen(_) => ("显示模式: 兼容覆盖层 (非全屏)", false),
+        GameWindowMode::Unknown => ("显示模式: 未检测到配置", false),
+    }
 }
 
 fn resolve_release_open_url(state: &AppUpdateUiState) -> &str {

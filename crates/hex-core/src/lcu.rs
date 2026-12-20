@@ -1,9 +1,9 @@
 //! Local LCU REST and WebSocket client (`127.0.0.1:{port}`) with strict PII stripping.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use base64::engine::general_purpose::STANDARD;
@@ -18,7 +18,7 @@ use rustls::crypto::{
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, Error as RustlsError, SignatureScheme};
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use tokio::sync::{mpsc, watch};
 use tokio::time::sleep;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -29,7 +29,8 @@ use tokio_tungstenite::{connect_async_tls_with_config, Connector};
 use tracing::{debug, warn};
 
 use crate::models::{
-    ChampSelectState, EndOfGameParticipant, EndOfGameStats, LoadingPlayerSlot, TeamSlot,
+    ChampSelectState, EndOfGameParticipant, EndOfGameStats, ItemSetSyncRequest, LoadingPlayerSlot,
+    TeamSlot,
 };
 use crate::player_rating::{
     is_valid_kiwi_match, MatchFetchResult, NormalizedMatch, NormalizedParticipant,
@@ -44,6 +45,17 @@ const EVENT_SUBSET_CHAMPIONS_LEGACY: &str =
 const EVENT_EOG_STATS: &str = "OnJsonApiEvent_lol-end-of-game_v1_eog-stats-block";
 const EVENT_GAMEFLOW_PHASE: &str = "OnJsonApiEvent_lol-gameflow_v1_gameflow-phase";
 const EVENT_GAMEFLOW_SESSION: &str = "OnJsonApiEvent_lol-gameflow_v1_session";
+
+/// Fixed UID managed exclusively by Hexrs inside LCU custom item sets so user pages stay untouched.
+pub const HEXRS_ITEM_SET_UID: &str = "hexrs-auto-build-v1";
+
+/// Minimal current summoner identity required by LCU endpoints (strictly no display names).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CurrentSummonerIdentity {
+    pub puuid: String,
+    pub summoner_id: u64,
+    pub account_id: u64,
+}
 
 /// Snapshot of `/lol-gameflow/v1/session` containing phase, mode/queue, and both 5-player teams.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -137,6 +149,21 @@ impl LcuClient {
         Ok(Some(parsed))
     }
 
+    async fn put_json<T: Serialize>(&self, path: &str, body: &T) -> Result<()> {
+        let resp = self
+            .http
+            .put(self.rest_url(path))
+            .header(AUTHORIZATION, &self.auth_header)
+            .json(body)
+            .send()
+            .await
+            .with_context(|| format!("LCU PUT {path} failed"))?;
+
+        resp.error_for_status()
+            .with_context(|| format!("LCU PUT {path} returned error status"))?;
+        Ok(())
+    }
+
     /// Queries `/lol-champ-select/v1/session`. Returns `Ok(None)` when not in champ select.
     pub async fn get_champ_select_session(&self) -> Result<Option<ChampSelectState>> {
         let raw = self
@@ -214,18 +241,74 @@ impl LcuClient {
         Ok(raw.map(into_gameflow_session_snapshot))
     }
 
-    /// Queries `/lol-summoner/v1/current-summoner` for the local player's non-empty PUUID.
-    pub async fn get_current_summoner_puuid(&self) -> Result<Option<String>> {
+    /// Queries `/lol-summoner/v1/current-summoner` for the local player's PUUID and numeric IDs (zero PII).
+    pub async fn get_current_summoner_identity(&self) -> Result<Option<CurrentSummonerIdentity>> {
         let raw = self
             .get_json::<serde_json::Value>("/lol-summoner/v1/current-summoner")
             .await?;
-        Ok(raw.and_then(|val| {
-            val.get("puuid")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-        }))
+        Ok(raw.and_then(|val| parse_current_summoner_identity(&val)))
+    }
+
+    /// Queries `/lol-summoner/v1/current-summoner` for the local player's non-empty PUUID.
+    pub async fn get_current_summoner_puuid(&self) -> Result<Option<String>> {
+        Ok(self
+            .get_current_summoner_identity()
+            .await?
+            .map(|id| id.puuid)
+            .filter(|s| !s.is_empty()))
+    }
+
+    /// Queries `/lol-game-settings/v1/game-settings` for `General.WindowMode` (`0`=Fullscreen, `1`/`2`=Non-Fullscreen).
+    pub async fn get_game_settings_window_mode(&self) -> Result<Option<u8>> {
+        let raw = self
+            .get_json::<serde_json::Value>("/lol-game-settings/v1/game-settings")
+            .await?;
+        Ok(raw
+            .as_ref()
+            .and_then(parse_lcu_game_settings_window_mode))
+    }
+
+    /// Synchronizes Hexrs's recommended build into the native in-game shop via
+    /// `/lol-item-sets/v1/item-sets/{summonerId}/sets`, preserving all user-created item sets.
+    pub async fn sync_hexrs_item_set(
+        &self,
+        identity: &CurrentSummonerIdentity,
+        req: &ItemSetSyncRequest,
+    ) -> Result<()> {
+        if identity.summoner_id == 0 {
+            anyhow::bail!("当前召唤师 summonerId 无效，无法同步商店装备方案");
+        }
+        if req.champion_id <= 0 {
+            anyhow::bail!("当前英雄 ID 无效，无法同步商店装备方案");
+        }
+        let has_any_item = req
+            .blocks
+            .iter()
+            .any(|b| b.item_ids.iter().any(|&id| id > 0));
+        if !has_any_item {
+            anyhow::bail!("推荐出装列表为空，跳过同步");
+        }
+
+        let path = format!("/lol-item-sets/v1/item-sets/{}/sets", identity.summoner_id);
+        let existing = match self.get_json::<serde_json::Value>(&path).await {
+            Ok(val) => val,
+            Err(err) => {
+                debug!(error = %err, "GET existing LCU item sets failed; creating fresh payload");
+                None
+            }
+        };
+
+        let timestamp_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let account_id = if identity.account_id > 0 {
+            identity.account_id
+        } else {
+            identity.summoner_id
+        };
+        let merged = merge_hexrs_item_set_payload(existing, account_id, req, timestamp_ms);
+        self.put_json(&path, &merged).await
     }
 
     /// Queries `/lol-end-of-game/v1/eog-stats-block` and strips all player PII during deserialization.
@@ -1167,6 +1250,160 @@ struct RawEogPlayer {
     stats: HashMap<String, serde_json::Value>,
 }
 
+fn parse_u64_field(val: &serde_json::Value, key: &str) -> u64 {
+    val.get(key)
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_i64().and_then(|n| u64::try_from(n).ok()))
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+        })
+        .unwrap_or(0)
+}
+
+fn parse_current_summoner_identity(val: &serde_json::Value) -> Option<CurrentSummonerIdentity> {
+    let puuid = val
+        .get("puuid")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned();
+    let summoner_id = parse_u64_field(val, "summonerId");
+    let account_id = parse_u64_field(val, "accountId");
+    if puuid.is_empty() && summoner_id == 0 {
+        return None;
+    }
+    Some(CurrentSummonerIdentity {
+        puuid,
+        summoner_id,
+        account_id: if account_id > 0 {
+            account_id
+        } else {
+            summoner_id
+        },
+    })
+}
+
+/// Extracts `General.WindowMode` (`0`/`1`/`2`) from an LCU `/lol-game-settings/v1/game-settings` JSON payload.
+pub fn parse_lcu_game_settings_window_mode(val: &serde_json::Value) -> Option<u8> {
+    let raw = val
+        .get("General")
+        .and_then(|g| g.get("WindowMode"))
+        .or_else(|| {
+            val.get("data")
+                .and_then(|d| d.get("General"))
+                .and_then(|g| g.get("WindowMode"))
+        })?;
+    raw.as_u64()
+        .and_then(|n| u8::try_from(n).ok())
+        .or_else(|| raw.as_i64().and_then(|n| u8::try_from(n).ok()))
+        .or_else(|| raw.as_str().and_then(|s| s.trim().parse::<u8>().ok()))
+}
+
+/// Builds a merged `/lol-item-sets/v1/item-sets/{summonerId}/sets` PUT body that preserves all
+/// user-authored custom item sets and inserts/replaces only Hexrs's managed entry (`HEXRS_ITEM_SET_UID`).
+pub fn merge_hexrs_item_set_payload(
+    existing: Option<serde_json::Value>,
+    fallback_account_id: u64,
+    req: &ItemSetSyncRequest,
+    timestamp_ms: u64,
+) -> serde_json::Value {
+    let mut root = match existing {
+        Some(serde_json::Value::Object(map)) => map,
+        _ => serde_json::Map::new(),
+    };
+
+    let existing_account_id = root
+        .get("accountId")
+        .and_then(|v| v.as_u64())
+        .filter(|&id| id > 0)
+        .unwrap_or(fallback_account_id);
+    root.insert(
+        "accountId".to_owned(),
+        serde_json::Value::from(existing_account_id),
+    );
+    root.insert(
+        "timestamp".to_owned(),
+        serde_json::Value::from(timestamp_ms),
+    );
+
+    let mut preserved: Vec<serde_json::Value> = root
+        .get("itemSets")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|entry| {
+            let is_hexrs_uid = entry
+                .get("uid")
+                .and_then(|v| v.as_str())
+                .is_some_and(|uid| uid == HEXRS_ITEM_SET_UID);
+            let is_hexrs_title = entry
+                .get("title")
+                .and_then(|v| v.as_str())
+                .is_some_and(|title| title.starts_with("[Hexrs] "));
+            !is_hexrs_uid && !is_hexrs_title
+        })
+        .collect();
+
+    let blocks_json: Vec<serde_json::Value> = req
+        .blocks
+        .iter()
+        .filter_map(|block| {
+            let mut seen_ids = HashSet::new();
+            let items: Vec<serde_json::Value> = block
+                .item_ids
+                .iter()
+                .copied()
+                .filter(|&id| id > 0 && seen_ids.insert(id))
+                .map(|id| {
+                    serde_json::json!({
+                        "id": id.to_string(),
+                        "count": 1,
+                    })
+                })
+                .collect();
+            if items.is_empty() {
+                return None;
+            }
+            Some(serde_json::json!({
+                "type": block.title,
+                "items": items,
+                "hideIfSummonerSpell": "",
+                "showIfSummonerSpell": "",
+            }))
+        })
+        .collect();
+
+    let title = if req.title.trim().is_empty() {
+        format!("[Hexrs] {}", req.hero_name_zh)
+    } else if req.title.starts_with("[Hexrs] ") {
+        req.title.clone()
+    } else {
+        format!("[Hexrs] {}", req.title)
+    };
+
+    let hexrs_set = serde_json::json!({
+        "uid": HEXRS_ITEM_SET_UID,
+        "title": title,
+        "type": "custom",
+        "map": "any",
+        "mode": "any",
+        "sortrank": 0,
+        "priority": true,
+        "startedFrom": "blank",
+        "associatedChampions": [req.champion_id],
+        "associatedMaps": [],
+        "blocks": blocks_json,
+    });
+
+    let mut next_sets = Vec::with_capacity(preserved.len() + 1);
+    next_sets.push(hexrs_set);
+    next_sets.append(&mut preserved);
+    root.insert("itemSets".to_owned(), serde_json::Value::Array(next_sets));
+
+    serde_json::Value::Object(root)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1290,5 +1527,70 @@ mod tests {
             }
             other => panic!("unexpected parsed event: {other:?}"),
         }
+    }
+
+    #[test]
+    fn merges_hexrs_item_set_while_preserving_user_sets_and_replacing_old_hexrs_entry() {
+        let existing = serde_json::json!({
+            "accountId": 998877,
+            "timestamp": 1000,
+            "itemSets": [
+                {
+                    "uid": "user-custom-1",
+                    "title": "My Jungle Page",
+                    "blocks": []
+                },
+                {
+                    "uid": HEXRS_ITEM_SET_UID,
+                    "title": "[Hexrs] 旧英雄",
+                    "blocks": []
+                }
+            ]
+        });
+        let req = ItemSetSyncRequest {
+            champion_id: 157,
+            hero_name_zh: "亚索".to_owned(),
+            title: "[Hexrs] 亚索 · 暴击流".to_owned(),
+            blocks: vec![
+                crate::models::ItemSetBlockInput {
+                    title: "核心推荐出装".to_owned(),
+                    item_ids: vec![6672, 3031, 6672, 0],
+                },
+                crate::models::ItemSetBlockInput {
+                    title: "局势备选对策".to_owned(),
+                    item_ids: vec![3033, 3091],
+                },
+            ],
+        };
+
+        let merged = merge_hexrs_item_set_payload(Some(existing), 111, &req, 22222);
+        assert_eq!(merged["accountId"], 998877);
+        assert_eq!(merged["timestamp"], 22222);
+        let sets = merged["itemSets"].as_array().expect("itemSets array");
+        assert_eq!(sets.len(), 2);
+        assert_eq!(sets[0]["uid"], HEXRS_ITEM_SET_UID);
+        assert_eq!(sets[0]["associatedChampions"], serde_json::json!([157]));
+        assert_eq!(sets[0]["associatedMaps"], serde_json::json!([]));
+        assert_eq!(sets[0]["blocks"][0]["items"].as_array().unwrap().len(), 2);
+        assert_eq!(sets[0]["blocks"][0]["items"][0]["id"], "6672");
+        assert_eq!(sets[1]["uid"], "user-custom-1");
+    }
+
+    #[test]
+    fn parses_lcu_game_settings_window_mode_variants() {
+        assert_eq!(
+            parse_lcu_game_settings_window_mode(&serde_json::json!({"General": {"WindowMode": 0}})),
+            Some(0)
+        );
+        assert_eq!(
+            parse_lcu_game_settings_window_mode(
+                &serde_json::json!({"data": {"General": {"WindowMode": "2"}}})
+            ),
+            Some(2)
+        );
+        assert_eq!(
+            parse_lcu_game_settings_window_mode(&serde_json::json!({"HUD": {"Scale": 1.0}})),
+            None
+        );
     }
 }

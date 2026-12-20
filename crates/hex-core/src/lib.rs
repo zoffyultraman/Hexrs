@@ -8,11 +8,15 @@ pub mod process;
 pub mod sgp;
 pub mod state_machine;
 
-pub use lcu::{GameflowSessionSnapshot, LcuClient, LcuWsEvent};
+pub use lcu::{
+    merge_hexrs_item_set_payload, parse_lcu_game_settings_window_mode, CurrentSummonerIdentity,
+    GameflowSessionSnapshot, LcuClient, LcuWsEvent, HEXRS_ITEM_SET_UID,
+};
 pub use live::LiveClient;
 pub use models::{
     AppEvent, AppMode, AspectRoiPreset, AugmentOfferLayout, ChampSelectState,
-    EndOfGameParticipant, EndOfGameStats, HeroTier, LiveDeathThreat, LiveGameState,
+    EndOfGameParticipant, EndOfGameStats, GameWindowMode, GameWindowModeInfo, HeroTier,
+    ItemSetBlockInput, ItemSetSyncRequest, ItemSetSyncStatus, LiveDeathThreat, LiveGameState,
     LivePlayerEntry, LoadingPlayerSlot, LoadingScreenSnapshot, LoadingTeamSide,
     PremadeGroupSummary, RatingTierRule, RatingTitlesConfig, RoiManifest, RoiRect,
     SummonerRatingStatus, SummonerRatingSummary, TeamRatingsSnapshot, TeamSlot,
@@ -22,8 +26,9 @@ pub use player_rating::{
     NormalizedMatch, NormalizedParticipant,
 };
 pub use process::{
-    is_current_process_elevated, parse_raw_cmdline_credentials,
-    parse_raw_cmdline_credentials_full, LcuCredentials, ProcessMonitor, ProcessSnapshot,
+    detect_local_game_window_mode, is_current_process_elevated, parse_game_cfg_window_mode,
+    parse_raw_cmdline_credentials, parse_raw_cmdline_credentials_full, window_mode_from_raw,
+    LcuCredentials, ProcessMonitor, ProcessSnapshot,
 };
 pub use sgp::{get_sgp_match_history_url, get_sgp_server_id, SgpClient};
 pub use state_machine::{spawn_core_service, CoreDiagnostics, CoreHandle, CoreRuntime};
