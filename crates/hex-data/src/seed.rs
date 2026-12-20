@@ -1005,6 +1005,38 @@ fn populate_inner(conn: &Connection) -> Result<()> {
         )?;
     }
 
+    const SEED_ARAM_BALANCES: &[(i32, f64, f64, f64, f64, f64, f64)] = &[
+        // (hero_id, dmg_dealt, dmg_taken, healing, shielding, ability_haste, tenacity)
+        (777, 1.05, 0.97, 1.0, 1.0, 0.0, 1.0),
+        (238, 1.05, 0.95, 1.0, 1.0, 0.0, 1.2),
+        (145, 1.0, 0.90, 1.0, 1.0, 0.0, 1.0),
+        (67, 1.0, 0.95, 1.0, 1.0, 0.0, 1.0),
+        (875, 1.0, 1.10, 1.0, 1.0, 0.0, 1.0),
+        (122, 1.05, 1.0, 1.0, 1.0, 0.0, 1.0),
+        (89, 0.95, 1.05, 1.0, 1.0, 0.0, 1.0),
+        (63, 0.95, 1.10, 1.0, 1.0, -10.0, 1.0),
+        (99, 0.90, 1.10, 1.0, 0.90, 0.0, 1.0),
+        (101, 0.93, 1.05, 1.0, 1.0, 0.0, 1.0),
+        (876, 0.95, 1.05, 1.0, 1.0, 0.0, 1.0),
+        (141, 1.0, 1.0, 0.80, 1.0, 0.0, 1.2),
+        (887, 1.02, 1.0, 1.0, 1.0, 0.0, 1.0),
+        (498, 1.05, 1.0, 1.0, 1.0, 0.0, 1.0),
+        (497, 1.0, 0.95, 1.0, 1.0, 10.0, 1.0),
+        (64, 1.05, 0.95, 1.10, 1.20, 0.0, 1.0),
+        (55, 1.0, 1.0, 1.0, 1.0, 10.0, 1.2),
+        (119, 1.05, 0.95, 1.0, 1.0, 0.0, 1.0),
+    ];
+    for &(hero_id, dmg_dealt, dmg_taken, healing, shielding, ability_haste, tenacity) in
+        SEED_ARAM_BALANCES
+    {
+        conn.execute(
+            "INSERT OR REPLACE INTO hero_aram_balance
+             (hero_id, dmg_dealt, dmg_taken, healing, shielding, ability_haste, tenacity)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![hero_id, dmg_dealt, dmg_taken, healing, shielding, ability_haste, tenacity],
+        )?;
+    }
+
     conn.execute(
         "INSERT OR REPLACE INTO meta_info (key, value) VALUES ('seed_version', '1')",
         [],

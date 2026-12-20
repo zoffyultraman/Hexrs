@@ -131,6 +131,21 @@ pub fn warning_text() -> Rgba {
     rgb(0xF87171)
 }
 
+/// Positive balance buff pill background (emerald green).
+pub fn buff_bg() -> Rgba {
+    rgba(0x34D39926)
+}
+
+/// Positive balance buff pill border (emerald green).
+pub fn buff_border() -> Rgba {
+    rgba(0x34D39973)
+}
+
+/// Positive balance buff pill text (`#34D399`).
+pub fn buff_text() -> Rgba {
+    rgb(0x34D399)
+}
+
 /// Glowing gold background for synergy alerts.
 pub fn synergy_gold_bg() -> Rgba {
     rgba(0xE8C1702E)

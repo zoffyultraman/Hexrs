@@ -35,6 +35,21 @@ CHERRY_AUGMENTS_URL = (
     f"{CDRAGON_BASE}/plugins/rcp-be-lol-game-data/global/zh_cn/v1/cherry-augments.json"
 )
 ARENA_DATA_URL = f"{CDRAGON_BASE}/cdragon/arena/zh_cn.json"
+ARAM_BALANCE_URLS = (
+    "https://cdn.jsdelivr.net/npm/balance-buff-viewer-plugin@latest/dist/balance.json",
+    "https://unpkg.com/balance-buff-viewer-plugin@latest/dist/balance.json",
+)
+ARAM_RATIO_STAT_KEYS = (
+    "dmg_dealt",
+    "dmg_taken",
+    "healing",
+    "shielding",
+    "tenacity",
+    "attack_speed",
+    "energy_regen",
+    "mana_regen",
+    "movement_speed",
+)
 
 DCT_SIZE = 32
 LOW_FREQ_SIZE = 8
@@ -144,6 +159,55 @@ def fetch_json(session: requests.Session, url: str, timeout: int = 30) -> Any:
     resp = session.get(url, timeout=timeout)
     resp.raise_for_status()
     return resp.json()
+
+
+def fetch_aram_balance_map(
+    session: requests.Session,
+) -> tuple[dict[str, dict[str, float]], str]:
+    """Fetches per-champion ARAM balance modifiers from MIT-licensed balance-buff-viewer CDN."""
+    last_err: Exception | None = None
+    for url in ARAM_BALANCE_URLS:
+        try:
+            raw = fetch_json(session, url, timeout=25)
+            if not isinstance(raw, dict):
+                continue
+            patch = str(raw.get("_gamePatch") or raw.get("_patch") or "").strip()
+            result: dict[str, dict[str, float]] = {}
+            for key, entry in raw.items():
+                if not str(key).isdigit() or not isinstance(entry, dict):
+                    continue
+                hero_id = int(key)
+                if hero_id <= 0:
+                    continue
+                stats_root = entry.get("stats")
+                if not isinstance(stats_root, dict):
+                    continue
+                aram = stats_root.get("aram")
+                if not isinstance(aram, dict):
+                    continue
+                cleaned: dict[str, float] = {}
+                for stat_key in ARAM_RATIO_STAT_KEYS:
+                    raw_val = aram.get(stat_key)
+                    if isinstance(raw_val, (int, float)):
+                        val = round(float(raw_val), 4)
+                        if abs(val - 1.0) >= 1e-4:
+                            cleaned[stat_key] = val
+                raw_haste = aram.get("ability_haste")
+                if isinstance(raw_haste, (int, float)):
+                    haste = round(float(raw_haste), 2)
+                    if abs(haste) >= 1e-4:
+                        cleaned["ability_haste"] = haste
+                if cleaned:
+                    result[str(hero_id)] = cleaned
+            if result:
+                return result, patch
+        except Exception as err:
+            last_err = err
+            continue
+
+    if last_err is not None:
+        print(f"Warning: failed to fetch ARAM balance buffs ({last_err}); continuing without them")
+    return {}, ""
 
 
 def rarity_zh(raw_rarity: Any) -> str:
@@ -330,10 +394,14 @@ def fetch_cdragon_metadata(
             }
         )
 
+    aram_balance, aram_balance_patch = fetch_aram_balance_map(session)
+
     return {
         "champions": champions,
         "items": items,
         "augments": augments,
+        "aram_balance": aram_balance,
+        "aram_balance_patch": aram_balance_patch,
     }
 
 
@@ -373,10 +441,11 @@ def main() -> None:
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     hashed_ok = sum(1 for a in payload["augments"] if a["phash"] != "0000000000000000")
+    balance_cnt = len(payload.get("aram_balance") or {})
     print(
         f"Saved {len(payload['champions'])} champions, "
         f"{len(payload['items'])} items, {len(payload['augments'])} augments "
-        f"({hashed_ok} pHashed) -> {args.output}"
+        f"({hashed_ok} pHashed), {balance_cnt} ARAM balance entries -> {args.output}"
     )
 
 

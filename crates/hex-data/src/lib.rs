@@ -19,10 +19,10 @@ pub use app_update::{
 };
 
 pub use db::{
-    bayesian_smoothed_win_rate, data_dir, db_path, AugmentEvaluation, AugmentHashEntry,
-    AugmentNameEntry, BenchHighlight, BuildItemInfo, DynamicBuildPlan, HeroPreview, HeroStats,
-    MetaEngine, SynergyAlert, SynergyRecommendation, TeamDiagnosis, TeamRecommendations,
-    AUGMENT_MIN_HERO_SAMPLES,
+    bayesian_smoothed_win_rate, data_dir, db_path, AramBalanceBuff, AramBalanceChip,
+    AramBalanceSummary, AugmentEvaluation, AugmentHashEntry, AugmentNameEntry, BenchHighlight,
+    BuildItemInfo, DynamicBuildPlan, HeroPreview, HeroStats, MetaEngine, SynergyAlert,
+    SynergyRecommendation, TeamDiagnosis, TeamRecommendations, AUGMENT_MIN_HERO_SAMPLES,
 };
 pub use economy::{evaluate_economy_reminder, EconomyAlertLevel, EconomyReminder};
 pub use icons::IconCache;

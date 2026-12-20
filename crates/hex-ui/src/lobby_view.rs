@@ -3,8 +3,8 @@
 use gpui::{div, prelude::*, px, AnyElement, Context, Div, FontWeight, SharedString};
 use hex_core::{AppMode, ChampSelectState, ItemSetSyncStatus, PremadeGroupSummary};
 use hex_data::{
-    AugmentEvaluation, BenchHighlight, DynamicBuildPlan, HeroPreview, HeroStats,
-    SynergyRecommendation, TeamDiagnosis, TeamRecommendations,
+    AramBalanceBuff, AramBalanceSummary, AugmentEvaluation, BenchHighlight, DynamicBuildPlan,
+    HeroPreview, HeroStats, SynergyRecommendation, TeamDiagnosis, TeamRecommendations,
 };
 
 use crate::app::{AppUpdateUiState, HexrsApp, SelfUpdateUiStage, APP_VERSION};
@@ -25,6 +25,7 @@ pub fn render_lobby_sidebar(app: &HexrsApp, cx: &mut Context<HexrsApp>) -> Div {
     let expanded_hero_id = app.expanded_hero_id;
     let selected_preview = app.selected_preview.as_ref();
     let is_preview = app.preview_mode == Some(AppMode::LobbyDocked);
+    let show_aram_balance = should_show_aram_balance(champ_select);
     let preview_ratings = (is_preview && champ_select.is_none()).then(|| app.preview_team_ratings());
     let premade_groups: &[PremadeGroupSummary] = app
         .team_ratings
@@ -73,6 +74,7 @@ pub fn render_lobby_sidebar(app: &HexrsApp, cx: &mut Context<HexrsApp>) -> Div {
                     active_hero_id,
                     expanded_hero_id,
                     selected_preview,
+                    show_aram_balance,
                     app.auto_sync_item_sets,
                     lcu_connected,
                     app.item_set_sync_in_flight_hero_id,
@@ -88,6 +90,7 @@ pub fn render_lobby_sidebar(app: &HexrsApp, cx: &mut Context<HexrsApp>) -> Div {
                         active_hero_id,
                         expanded_hero_id,
                         selected_preview,
+                        show_aram_balance,
                         cx,
                     ))
                 })
@@ -96,6 +99,7 @@ pub fn render_lobby_sidebar(app: &HexrsApp, cx: &mut Context<HexrsApp>) -> Div {
                         bench,
                         expanded_hero_id,
                         selected_preview,
+                        show_aram_balance,
                         cx,
                     ))
                 })
@@ -104,6 +108,7 @@ pub fn render_lobby_sidebar(app: &HexrsApp, cx: &mut Context<HexrsApp>) -> Div {
                     recs,
                     expanded_hero_id,
                     selected_preview,
+                    show_aram_balance,
                     cx,
                 )),
         )
@@ -412,6 +417,7 @@ fn render_active_hero_section(
     active_hero_id: Option<i32>,
     expanded_hero_id: Option<i32>,
     selected_preview: Option<&HeroPreview>,
+    show_aram_balance: bool,
     auto_sync_item_sets: bool,
     lcu_connected: bool,
     sync_in_flight_hero_id: Option<i32>,
@@ -566,7 +572,13 @@ fn render_active_hero_section(
                 )
                 .when(!hero.tags.is_empty(), |card| {
                     card.child(render_tag_row(&hero.tags))
-                }),
+                })
+                .when_some(
+                    show_aram_balance
+                        .then(|| render_aram_balance_strip(hero.aram_balance.as_ref(), true))
+                        .flatten(),
+                    |card, strip| card.child(strip),
+                ),
         )
         .child(render_shop_sync_bar(
             hero_id,
@@ -577,7 +589,7 @@ fn render_active_hero_section(
             cx,
         ))
         .when_some(preview_matches, |container, preview| {
-            container.child(render_hero_preview_drawer(preview))
+            container.child(render_hero_preview_drawer(preview, false))
         })
 }
 
@@ -751,6 +763,7 @@ fn render_team_heroes_section(
     active_hero_id: Option<i32>,
     expanded_hero_id: Option<i32>,
     selected_preview: Option<&HeroPreview>,
+    show_aram_balance: bool,
     cx: &mut Context<HexrsApp>,
 ) -> Div {
     let mut pills = div().flex().flex_wrap().gap_1();
@@ -796,6 +809,12 @@ fn render_team_heroes_section(
                         .font_family(theme::MONO_FONT)
                         .text_color(theme::win_rate_color(hero.win_rate))
                         .child(format!("{:.1}%", hero.win_rate)),
+                )
+                .when_some(
+                    show_aram_balance
+                        .then(|| render_aram_balance_micro_tag(hero.aram_balance.as_ref()))
+                        .flatten(),
+                    |pill, badge| pill.child(badge),
                 ),
         );
     }
@@ -836,7 +855,7 @@ fn render_team_heroes_section(
         )
         .child(pills)
         .when_some(preview_for_team, |container, preview| {
-            container.child(render_hero_preview_drawer(preview))
+            container.child(render_hero_preview_drawer(preview, show_aram_balance))
         })
 }
 
@@ -844,6 +863,7 @@ fn render_bench_section(
     bench: &[BenchHighlight],
     expanded_hero_id: Option<i32>,
     selected_preview: Option<&HeroPreview>,
+    show_aram_balance: bool,
     cx: &mut Context<HexrsApp>,
 ) -> Div {
     let mut pills = div().flex().flex_wrap().gap_1();
@@ -888,6 +908,12 @@ fn render_bench_section(
                         .font_family(theme::MONO_FONT)
                         .text_color(theme::win_rate_color(item.win_rate))
                         .child(format!("{:.1}%", item.win_rate)),
+                )
+                .when_some(
+                    show_aram_balance
+                        .then(|| render_aram_balance_micro_tag(item.aram_balance.as_ref()))
+                        .flatten(),
+                    |pill, badge| pill.child(badge),
                 ),
         );
     }
@@ -926,7 +952,7 @@ fn render_bench_section(
         )
         .child(pills)
         .when_some(preview_for_bench, |container, preview| {
-            container.child(render_hero_preview_drawer(preview))
+            container.child(render_hero_preview_drawer(preview, show_aram_balance))
         })
 }
 
@@ -1040,6 +1066,7 @@ fn render_recommendations_section(
     recs: &TeamRecommendations,
     expanded_hero_id: Option<i32>,
     selected_preview: Option<&HeroPreview>,
+    show_aram_balance: bool,
     cx: &mut Context<HexrsApp>,
 ) -> Div {
     let mut list = div().flex().flex_col().gap_2();
@@ -1057,6 +1084,7 @@ fn render_recommendations_section(
                 rec,
                 expanded_hero_id,
                 selected_preview,
+                show_aram_balance,
                 cx,
             ));
         }
@@ -1092,6 +1120,7 @@ fn render_recommendation_row(
     rec: &SynergyRecommendation,
     expanded_hero_id: Option<i32>,
     selected_preview: Option<&HeroPreview>,
+    show_aram_balance: bool,
     cx: &mut Context<HexrsApp>,
 ) -> AnyElement {
     let hero_id = rec.hero_id;
@@ -1185,12 +1214,142 @@ fn render_recommendation_row(
                 }),
         )
         .when_some(preview_matches, |container, preview| {
-            container.child(render_hero_preview_drawer(preview))
+            container.child(render_hero_preview_drawer(preview, show_aram_balance))
         })
         .into_any_element()
 }
 
-fn render_hero_preview_drawer(preview: &HeroPreview) -> Div {
+fn should_show_aram_balance(champ_select: Option<&ChampSelectState>) -> bool {
+    let Some(cs) = champ_select else {
+        return true;
+    };
+    if cs.queue_id == Some(1700) || cs.game_mode.eq_ignore_ascii_case("CHERRY") {
+        return false;
+    }
+    true
+}
+
+fn render_aram_balance_micro_tag(balance: Option<&AramBalanceBuff>) -> Option<Div> {
+    let summary = balance?.net_summary();
+    let (label, text_col, bg_col, border_col) = match summary {
+        AramBalanceSummary::Buffed => ("增", theme::buff_text(), theme::buff_bg(), theme::buff_border()),
+        AramBalanceSummary::Nerfed => (
+            "削",
+            theme::warning_text(),
+            theme::warning_bg(),
+            theme::warning_border(),
+        ),
+        AramBalanceSummary::Mixed => ("调", theme::gold(), theme::gold_dim(), theme::border_gold()),
+        AramBalanceSummary::Neutral => return None,
+    };
+    Some(
+        div()
+            .px(px(3.5))
+            .py(px(0.5))
+            .rounded(px(2.0))
+            .bg(bg_col)
+            .border_1()
+            .border_color(border_col)
+            .text_size(px(9.5))
+            .font_weight(FontWeight::BOLD)
+            .text_color(text_col)
+            .child(label),
+    )
+}
+
+fn render_aram_balance_strip(
+    balance: Option<&AramBalanceBuff>,
+    show_neutral_label: bool,
+) -> Option<Div> {
+    let chips = balance.map(AramBalanceBuff::chips).unwrap_or_default();
+    if chips.is_empty() {
+        if !show_neutral_label {
+            return None;
+        }
+        return Some(
+            div()
+                .pt(px(4.0))
+                .border_t_1()
+                .border_color(theme::border_subtle())
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::text_muted())
+                        .child("ARAM 平衡"),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(theme::text_muted())
+                        .child("无额外增减益"),
+                ),
+        );
+    }
+
+    let mut chip_row = div().flex().flex_wrap().gap_1();
+    for chip in chips {
+        let (bg_col, border_col, text_col) = if chip.is_buff {
+            (theme::buff_bg(), theme::buff_border(), theme::buff_text())
+        } else {
+            (
+                theme::warning_bg(),
+                theme::warning_border(),
+                theme::warning_text(),
+            )
+        };
+        chip_row = chip_row.child(
+            div()
+                .px(px(5.0))
+                .py(px(1.5))
+                .rounded(px(3.0))
+                .bg(bg_col)
+                .border_1()
+                .border_color(border_col)
+                .flex()
+                .items_center()
+                .gap(px(3.0))
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::text_secondary())
+                        .child(chip.label),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::BOLD)
+                        .font_family(theme::MONO_FONT)
+                        .text_color(text_col)
+                        .child(chip.value_text),
+                ),
+        );
+    }
+
+    Some(
+        div()
+            .pt(px(4.0))
+            .border_t_1()
+            .border_color(theme::border_subtle())
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::gold())
+                    .child("ARAM 英雄平衡 Buff"),
+            )
+            .child(chip_row),
+    )
+}
+
+fn render_hero_preview_drawer(preview: &HeroPreview, show_aram_balance: bool) -> Div {
     let mut aug_list = div().flex().flex_col().gap_1();
     if preview.top_augments.is_empty() {
         aug_list = aug_list.child(
@@ -1228,6 +1387,12 @@ fn render_hero_preview_drawer(preview: &HeroPreview) -> Div {
         .flex()
         .flex_col()
         .gap_2()
+        .when_some(
+            show_aram_balance
+                .then(|| render_aram_balance_strip(preview.aram_balance.as_ref(), true))
+                .flatten(),
+            |drawer, strip| drawer.child(strip),
+        )
         .child(
             div()
                 .text_xs()

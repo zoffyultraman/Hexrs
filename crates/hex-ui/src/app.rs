@@ -3833,9 +3833,9 @@ fn render_diagnostics_panel(app: &HexrsApp, cx: &mut Context<HexrsApp>) -> Div {
 
     let auto_accept_label = if app.auto_accept_match {
         if app.auto_accept_count > 0 {
-            format!("已开启 (本次已自动接受 {} 次)", app.auto_accept_count)
+            format!("已开启 (随机 2~5 秒 · 本次已接受 {} 次)", app.auto_accept_count)
         } else {
-            "已开启 (匹配弹出时自动接受)".to_owned()
+            "已开启 (弹出后随机 2~5 秒自动接受)".to_owned()
         }
     } else {
         "已关闭".to_owned()

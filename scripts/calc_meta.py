@@ -596,6 +596,20 @@ def init_sqlite_schema(conn: sqlite3.Connection, data_version: str) -> None:
             win_rate        REAL NOT NULL
         );
 
+        CREATE TABLE IF NOT EXISTS hero_aram_balance (
+            hero_id       INTEGER PRIMARY KEY,
+            dmg_dealt     REAL NOT NULL DEFAULT 1.0,
+            dmg_taken     REAL NOT NULL DEFAULT 1.0,
+            healing       REAL NOT NULL DEFAULT 1.0,
+            shielding     REAL NOT NULL DEFAULT 1.0,
+            ability_haste REAL NOT NULL DEFAULT 0.0,
+            tenacity      REAL NOT NULL DEFAULT 1.0,
+            attack_speed  REAL NOT NULL DEFAULT 1.0,
+            energy_regen  REAL NOT NULL DEFAULT 1.0,
+            mana_regen    REAL NOT NULL DEFAULT 1.0,
+            move_speed    REAL NOT NULL DEFAULT 1.0
+        );
+
         CREATE INDEX IF NOT EXISTS idx_champions_alias ON champions (alias);
         CREATE INDEX IF NOT EXISTS idx_hero_duo_a ON hero_duo_synergy (hero_a, duo_win_rate DESC);
         CREATE INDEX IF NOT EXISTS idx_hero_duo_b ON hero_duo_synergy (hero_b, duo_win_rate DESC);
@@ -978,6 +992,70 @@ def build_meta_database(
                 (lo, hi, wr, lift, n),
             )
 
+        aram_balance_map = cdragon_meta.get("aram_balance") or {}
+        if isinstance(aram_balance_map, dict):
+            for raw_hid, stats in aram_balance_map.items():
+                if not str(raw_hid).isdigit() or not isinstance(stats, dict):
+                    continue
+                hid = int(raw_hid)
+                if hid <= 0:
+                    continue
+                dmg_dealt = float(stats.get("dmg_dealt", 1.0))
+                dmg_taken = float(stats.get("dmg_taken", 1.0))
+                healing = float(stats.get("healing", 1.0))
+                shielding = float(stats.get("shielding", 1.0))
+                ability_haste = float(stats.get("ability_haste", 0.0))
+                tenacity = float(stats.get("tenacity", 1.0))
+                attack_speed = float(stats.get("attack_speed", 1.0))
+                energy_regen = float(stats.get("energy_regen", 1.0))
+                mana_regen = float(stats.get("mana_regen", 1.0))
+                move_speed = float(stats.get("movement_speed", stats.get("move_speed", 1.0)))
+                has_diff = any(
+                    abs(v - 1.0) >= 1e-4
+                    for v in (
+                        dmg_dealt,
+                        dmg_taken,
+                        healing,
+                        shielding,
+                        tenacity,
+                        attack_speed,
+                        energy_regen,
+                        mana_regen,
+                        move_speed,
+                    )
+                ) or abs(ability_haste) >= 1e-4
+                if not has_diff:
+                    continue
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO hero_aram_balance (
+                        hero_id, dmg_dealt, dmg_taken, healing, shielding,
+                        ability_haste, tenacity, attack_speed, energy_regen,
+                        mana_regen, move_speed
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        hid,
+                        dmg_dealt,
+                        dmg_taken,
+                        healing,
+                        shielding,
+                        ability_haste,
+                        tenacity,
+                        attack_speed,
+                        energy_regen,
+                        mana_regen,
+                        move_speed,
+                    ),
+                )
+
+        aram_balance_patch = str(cdragon_meta.get("aram_balance_patch") or "").strip()
+        if aram_balance_patch:
+            conn.execute(
+                "INSERT OR REPLACE INTO meta_info (key, value) VALUES ('aram_balance_patch', ?)",
+                (aram_balance_patch,),
+            )
+
         conn.commit()
     finally:
         conn.close()
@@ -1074,7 +1152,7 @@ def main() -> None:
     if args.version:
         version = args.version
     elif aramhex_data is not None:
-        version = f"aramhex7-{aramhex_data['patch']}-{today_str}"
+        version = f"aramhex8-{aramhex_data['patch']}-{today_str}"
     else:
         version = f"cdragon-{today_str}"
 

@@ -82,6 +82,20 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
             win_rate        REAL NOT NULL
         );
 
+        CREATE TABLE IF NOT EXISTS hero_aram_balance (
+            hero_id       INTEGER PRIMARY KEY,
+            dmg_dealt     REAL NOT NULL DEFAULT 1.0,
+            dmg_taken     REAL NOT NULL DEFAULT 1.0,
+            healing       REAL NOT NULL DEFAULT 1.0,
+            shielding     REAL NOT NULL DEFAULT 1.0,
+            ability_haste REAL NOT NULL DEFAULT 0.0,
+            tenacity      REAL NOT NULL DEFAULT 1.0,
+            attack_speed  REAL NOT NULL DEFAULT 1.0,
+            energy_regen  REAL NOT NULL DEFAULT 1.0,
+            mana_regen    REAL NOT NULL DEFAULT 1.0,
+            move_speed    REAL NOT NULL DEFAULT 1.0
+        );
+
         CREATE INDEX IF NOT EXISTS idx_champions_alias
             ON champions (alias);
         CREATE INDEX IF NOT EXISTS idx_hero_duo_a

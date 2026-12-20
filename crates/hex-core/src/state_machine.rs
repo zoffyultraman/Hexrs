@@ -1,9 +1,12 @@
 //! Background Tokio runtime & state machine coordinating process polling, LCU WS/REST, and Live API.
 
+use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
+use std::hash::{BuildHasher, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use crossbeam_channel::{unbounded, Receiver, Sender};
@@ -33,6 +36,38 @@ const LIVE_API_POLL_INTERVAL: Duration = Duration::from_millis(600);
 const LIVE_API_IDLE_TICK_DIVIDER: u8 = 3;
 const MATCH_CACHE_TTL: Duration = Duration::from_secs(600);
 const MATCH_CACHE_MAX_ENTRIES: usize = 64;
+const AUTO_ACCEPT_MIN_DELAY_MS: u64 = 2_000;
+const AUTO_ACCEPT_MAX_DELAY_MS: u64 = 5_000;
+
+static AUTO_ACCEPT_RNG_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn sample_os_random_u64() -> u64 {
+    let seq = AUTO_ACCEPT_RNG_SEQ.fetch_add(1, Ordering::Relaxed);
+    let now_nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    // `RandomState::new()` draws fresh OS CSPRNG entropy (`BCryptGenRandom` on Windows).
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u64(seq);
+    hasher.write_u64(now_nanos);
+    let mut z = hasher.finish().wrapping_add(0x9e3779b97f4a7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+    z ^ (z >> 31)
+}
+
+/// Picks a millisecond-precise randomized ready-check delay in `2000..=5000 ms`,
+/// guaranteeing a different duration from the immediately preceding trigger.
+fn next_auto_accept_delay_ms(last_delay_ms: Option<u64>) -> u64 {
+    let span = AUTO_ACCEPT_MAX_DELAY_MS - AUTO_ACCEPT_MIN_DELAY_MS + 1;
+    let mut delay = AUTO_ACCEPT_MIN_DELAY_MS + (sample_os_random_u64() % span);
+    if Some(delay) == last_delay_ms {
+        let step = 1 + (sample_os_random_u64() % (span - 1));
+        delay = AUTO_ACCEPT_MIN_DELAY_MS + ((delay - AUTO_ACCEPT_MIN_DELAY_MS + step) % span);
+    }
+    delay
+}
 
 /// Diagnostic snapshot exposed via `CoreHandle::diagnostics()` for UI/tray inspection.
 #[derive(Debug, Clone, Default)]
@@ -284,6 +319,7 @@ struct CoordinatorState {
     auto_accept_enabled: bool,
     auto_accept_in_flight: bool,
     last_auto_accept_at: Option<Instant>,
+    last_auto_accept_delay_ms: Option<u64>,
     auto_accept_count: u32,
     eog_fetch_in_flight: bool,
     last_eog_fingerprint: Option<u64>,
@@ -336,6 +372,7 @@ impl CoordinatorState {
             auto_accept_enabled: true,
             auto_accept_in_flight: false,
             last_auto_accept_at: None,
+            last_auto_accept_delay_ms: None,
             auto_accept_count: 0,
             eog_fetch_in_flight: false,
             last_eog_fingerprint: None,
@@ -1462,15 +1499,41 @@ impl CoordinatorState {
         let Some(client) = self.active_lcu.clone() else {
             return;
         };
+        let delay_ms = next_auto_accept_delay_ms(self.last_auto_accept_delay_ms);
+        self.last_auto_accept_delay_ms = Some(delay_ms);
         self.auto_accept_in_flight = true;
-        self.last_auto_accept_at = Some(Instant::now());
+        info!(
+            delay_ms,
+            "scheduled randomized auto-accept delay for matchmaking ready-check"
+        );
+        let shared = Arc::clone(&self.shared);
         let tx = channels.auto_accept_result_tx.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(250)).await;
-            let ok = match client.accept_ready_check().await {
-                Ok(()) => true,
-                Err(err) => {
-                    debug!(error = %err, "auto-accept ready-check request failed");
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            let still_enabled = shared
+                .read()
+                .map(|guard| guard.auto_accept_enabled)
+                .unwrap_or(false);
+            if !still_enabled {
+                debug!(delay_ms, "auto-accept disabled during delay; skipping");
+                let _ = tx.send(false);
+                return;
+            }
+            let ok = match client.get_ready_check().await {
+                Ok(Some((state, response)))
+                    if state.eq_ignore_ascii_case("InProgress")
+                        && response.eq_ignore_ascii_case("None") =>
+                {
+                    match client.accept_ready_check().await {
+                        Ok(()) => true,
+                        Err(err) => {
+                            debug!(error = %err, delay_ms, "auto-accept ready-check request failed");
+                            false
+                        }
+                    }
+                }
+                _ => {
+                    debug!(delay_ms, "ready-check no longer pending after randomized delay; skipping");
                     false
                 }
             };
@@ -1491,11 +1554,36 @@ impl CoordinatorState {
         let Some(client) = self.active_lcu.clone() else {
             return;
         };
+        let delay_ms = next_auto_accept_delay_ms(self.last_auto_accept_delay_ms);
+        self.last_auto_accept_delay_ms = Some(delay_ms);
         self.auto_accept_in_flight = true;
-        self.last_auto_accept_at = Some(Instant::now());
+        let shared = Arc::clone(&self.shared);
         let tx = channels.auto_accept_result_tx.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            let pending = matches!(
+                client.get_ready_check().await,
+                Ok(Some((ref state, ref response)))
+                    if state.eq_ignore_ascii_case("InProgress")
+                        && response.eq_ignore_ascii_case("None")
+            );
+            if !pending {
+                let _ = tx.send(false);
+                return;
+            }
+            info!(
+                delay_ms,
+                "scheduled randomized auto-accept delay for polled ready-check"
+            );
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            let still_enabled = shared
+                .read()
+                .map(|guard| guard.auto_accept_enabled)
+                .unwrap_or(false);
+            if !still_enabled {
+                debug!(delay_ms, "auto-accept disabled during polled delay; skipping");
+                let _ = tx.send(false);
+                return;
+            }
             let ok = match client.get_ready_check().await {
                 Ok(Some((state, response)))
                     if state.eq_ignore_ascii_case("InProgress")
@@ -1512,9 +1600,11 @@ impl CoordinatorState {
     fn handle_auto_accept_finished(&mut self, accepted: bool) {
         self.auto_accept_in_flight = false;
         if accepted {
+            self.last_auto_accept_at = Some(Instant::now());
             self.auto_accept_count = self.auto_accept_count.saturating_add(1);
             info!(
                 auto_accept_count = self.auto_accept_count,
+                delay_ms = ?self.last_auto_accept_delay_ms,
                 "auto-accepted League matchmaking ready-check"
             );
             if let Ok(mut guard) = self.shared.write() {
@@ -1523,6 +1613,8 @@ impl CoordinatorState {
             let _ = self
                 .event_tx
                 .send(AppEvent::AutoAcceptCountUpdated(self.auto_accept_count));
+        } else {
+            self.last_auto_accept_at = None;
         }
     }
 
@@ -2538,5 +2630,28 @@ mod tests {
         assert_eq!(restored[3].puuid, "p4");
         assert_eq!(restored[4].slot_index, 4);
         assert_eq!(restored[4].puuid, "p5");
+    }
+
+    #[test]
+    fn auto_accept_delay_is_millisecond_random_in_2_to_5_seconds_and_non_repeating() {
+        let mut prev: Option<u64> = None;
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..200 {
+            let delay = next_auto_accept_delay_ms(prev);
+            assert!(
+                (AUTO_ACCEPT_MIN_DELAY_MS..=AUTO_ACCEPT_MAX_DELAY_MS).contains(&delay),
+                "delay {delay} out of 2000..=5000ms"
+            );
+            if let Some(p) = prev {
+                assert_ne!(delay, p, "consecutive delays should not repeat");
+            }
+            seen.insert(delay);
+            prev = Some(delay);
+        }
+        assert!(
+            seen.len() >= 100,
+            "expected high millisecond entropy across 200 draws, got only {} distinct values",
+            seen.len()
+        );
     }
 }

@@ -90,6 +90,136 @@ pub fn bayesian_smoothed_win_rate(wins: f64, games: f64, base_rate: f64, prior_c
     }
 }
 
+/// Overall net direction of a champion's ARAM balance adjustments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AramBalanceSummary {
+    Buffed,
+    Nerfed,
+    Mixed,
+    Neutral,
+}
+
+/// Single formatted ARAM balance modifier pill (e.g., `伤害 +10%`, `承伤 -10%`, `急速 +20`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AramBalanceChip {
+    pub label: String,
+    pub value_text: String,
+    pub is_buff: bool,
+}
+
+/// Official Riot ARAM champion balance modifiers (`hero_aram_balance` table).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AramBalanceBuff {
+    pub dmg_dealt: f64,
+    pub dmg_taken: f64,
+    pub healing: f64,
+    pub shielding: f64,
+    pub ability_haste: f64,
+    pub tenacity: f64,
+    pub attack_speed: f64,
+    pub energy_regen: f64,
+    pub mana_regen: f64,
+    pub move_speed: f64,
+}
+
+impl Default for AramBalanceBuff {
+    fn default() -> Self {
+        Self {
+            dmg_dealt: 1.0,
+            dmg_taken: 1.0,
+            healing: 1.0,
+            shielding: 1.0,
+            ability_haste: 0.0,
+            tenacity: 1.0,
+            attack_speed: 1.0,
+            energy_regen: 1.0,
+            mana_regen: 1.0,
+            move_speed: 1.0,
+        }
+    }
+}
+
+impl AramBalanceBuff {
+    /// Returns `true` when at least one ARAM modifier differs from neutral.
+    pub fn has_adjustments(&self) -> bool {
+        (self.dmg_dealt - 1.0).abs() >= 1e-4
+            || (self.dmg_taken - 1.0).abs() >= 1e-4
+            || (self.healing - 1.0).abs() >= 1e-4
+            || (self.shielding - 1.0).abs() >= 1e-4
+            || self.ability_haste.abs() >= 1e-4
+            || (self.tenacity - 1.0).abs() >= 1e-4
+            || (self.attack_speed - 1.0).abs() >= 1e-4
+            || (self.energy_regen - 1.0).abs() >= 1e-4
+            || (self.mana_regen - 1.0).abs() >= 1e-4
+            || (self.move_speed - 1.0).abs() >= 1e-4
+    }
+
+    /// Formats all active non-neutral ARAM modifiers into ordered UI pills.
+    pub fn chips(&self) -> Vec<AramBalanceChip> {
+        let mut out = Vec::new();
+        let push_ratio = |out: &mut Vec<AramBalanceChip>, label: &str, ratio: f64, higher_is_buff: bool| {
+            if (ratio - 1.0).abs() < 1e-4 {
+                return;
+            }
+            let pct = (ratio - 1.0) * 100.0;
+            let value_text = if (pct - pct.round()).abs() < 0.05 {
+                format!("{:+.0}%", pct.round())
+            } else {
+                format!("{pct:+.1}%")
+            };
+            let is_buff = if higher_is_buff {
+                ratio > 1.0
+            } else {
+                ratio < 1.0
+            };
+            out.push(AramBalanceChip {
+                label: label.to_owned(),
+                value_text,
+                is_buff,
+            });
+        };
+
+        push_ratio(&mut out, "伤害", self.dmg_dealt, true);
+        push_ratio(&mut out, "承伤", self.dmg_taken, false);
+        if self.ability_haste.abs() >= 1e-4 {
+            let value_text = if (self.ability_haste - self.ability_haste.round()).abs() < 0.05 {
+                format!("{:+.0}", self.ability_haste.round())
+            } else {
+                format!("{:+.1}", self.ability_haste)
+            };
+            out.push(AramBalanceChip {
+                label: "急速".to_owned(),
+                value_text,
+                is_buff: self.ability_haste > 0.0,
+            });
+        }
+        push_ratio(&mut out, "治疗", self.healing, true);
+        push_ratio(&mut out, "护盾", self.shielding, true);
+        push_ratio(&mut out, "韧性", self.tenacity, true);
+        push_ratio(&mut out, "攻速", self.attack_speed, true);
+        push_ratio(&mut out, "能量", self.energy_regen, true);
+        push_ratio(&mut out, "回蓝", self.mana_regen, true);
+        push_ratio(&mut out, "移速", self.move_speed, true);
+        out
+    }
+
+    /// Summarizes whether the champion's ARAM adjustments are pure buffs, pure nerfs, or mixed.
+    pub fn net_summary(&self) -> AramBalanceSummary {
+        let chips = self.chips();
+        if chips.is_empty() {
+            return AramBalanceSummary::Neutral;
+        }
+        let has_buff = chips.iter().any(|c| c.is_buff);
+        let has_nerf = chips.iter().any(|c| !c.is_buff);
+        match (has_buff, has_nerf) {
+            (true, false) => AramBalanceSummary::Buffed,
+            (false, true) => AramBalanceSummary::Nerfed,
+            (true, true) => AramBalanceSummary::Mixed,
+            (false, false) => AramBalanceSummary::Neutral,
+        }
+    }
+}
+
 /// Champion strength and metadata entry.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HeroStats {
@@ -101,6 +231,8 @@ pub struct HeroStats {
     pub win_rate: f64,
     pub pick_rate: f64,
     pub tags: Vec<String>,
+    #[serde(default)]
+    pub aram_balance: Option<AramBalanceBuff>,
 }
 
 /// Highlighted bench champion card sorted by tier & win rate.
@@ -111,6 +243,8 @@ pub struct BenchHighlight {
     pub tier: HeroTier,
     pub win_rate: f64,
     pub tags: Vec<String>,
+    #[serde(default)]
+    pub aram_balance: Option<AramBalanceBuff>,
 }
 
 /// Real-time team composition balance diagnosis.
@@ -203,6 +337,8 @@ pub struct HeroPreview {
     pub tier: HeroTier,
     pub win_rate: f64,
     pub tags: Vec<String>,
+    #[serde(default)]
+    pub aram_balance: Option<AramBalanceBuff>,
     pub top_augments: Vec<AugmentEvaluation>,
     pub core_builds: Vec<DynamicBuildPlan>,
 }
@@ -260,12 +396,16 @@ impl MetaEngine {
                     |row| row.get(0),
                 )
                 .unwrap_or(0);
+            let aram_balance_count: i64 = check_conn
+                .query_row("SELECT COUNT(*) FROM hero_aram_balance", [], |row| row.get(0))
+                .unwrap_or(0);
 
             hero_count == 0
                 || (cfg!(has_bundled_meta_db)
                     && (aug_count < 100
-                        || !data_version.starts_with("aramhex7-")
-                        || builds_hero_count < 100))
+                        || !data_version.starts_with("aramhex8-")
+                        || builds_hero_count < 100
+                        || aram_balance_count == 0))
         };
 
         if needs_init {
@@ -461,6 +601,7 @@ impl MetaEngine {
                     tier: stats.tier,
                     win_rate: stats.win_rate,
                     tags: stats.tags,
+                    aram_balance: stats.aram_balance,
                 });
             }
         }
@@ -677,6 +818,7 @@ impl MetaEngine {
             tier: stats.tier,
             win_rate: stats.win_rate,
             tags: stats.tags,
+            aram_balance: stats.aram_balance,
             top_augments,
             core_builds,
         })
@@ -1223,7 +1365,36 @@ struct HeroAttrRow {
     cc_score: f64,
 }
 
+fn query_hero_aram_balance(conn: &Connection, hero_id: i32) -> Option<AramBalanceBuff> {
+    conn.query_row(
+        "SELECT dmg_dealt, dmg_taken, healing, shielding, ability_haste,
+                tenacity, attack_speed, energy_regen, mana_regen, move_speed
+         FROM hero_aram_balance
+         WHERE hero_id = ?1",
+        params![hero_id],
+        |row| {
+            Ok(AramBalanceBuff {
+                dmg_dealt: row.get(0)?,
+                dmg_taken: row.get(1)?,
+                healing: row.get(2)?,
+                shielding: row.get(3)?,
+                ability_haste: row.get(4)?,
+                tenacity: row.get(5)?,
+                attack_speed: row.get(6)?,
+                energy_regen: row.get(7)?,
+                mana_regen: row.get(8)?,
+                move_speed: row.get(9)?,
+            })
+        },
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .filter(AramBalanceBuff::has_adjustments)
+}
+
 fn query_hero_stats(conn: &Connection, hero_id: i32) -> Option<HeroStats> {
+    let aram_balance = query_hero_aram_balance(conn, hero_id);
     conn.query_row(
         "SELECT c.hero_id, c.name_zh, c.title_zh, c.alias, t.tier, t.win_rate, t.pick_rate, t.tags
          FROM champions c
@@ -1243,6 +1414,7 @@ fn query_hero_stats(conn: &Connection, hero_id: i32) -> Option<HeroStats> {
                 win_rate,
                 pick_rate: row.get(6)?,
                 tags: parse_tags(&tags_raw),
+                aram_balance: aram_balance.clone(),
             })
         },
     )
@@ -1780,5 +1952,57 @@ mod tests {
             engine.resolve_champion_id_by_alias("game_character_displayname_"),
             None
         );
+    }
+
+    #[test]
+    fn formats_aram_balance_chips_and_queries_seeded_hero_balance() {
+        let buff = AramBalanceBuff {
+            dmg_dealt: 1.10,
+            dmg_taken: 0.90,
+            ability_haste: 20.0,
+            ..Default::default()
+        };
+        let chips = buff.chips();
+        assert_eq!(chips.len(), 3);
+        assert_eq!(chips[0].label, "伤害");
+        assert_eq!(chips[0].value_text, "+10%");
+        assert!(chips[0].is_buff);
+        assert_eq!(chips[1].label, "承伤");
+        assert_eq!(chips[1].value_text, "-10%");
+        assert!(chips[1].is_buff);
+        assert_eq!(chips[2].label, "急速");
+        assert_eq!(chips[2].value_text, "+20");
+        assert!(chips[2].is_buff);
+        assert_eq!(buff.net_summary(), AramBalanceSummary::Buffed);
+
+        let nerf = AramBalanceBuff {
+            dmg_dealt: 0.90,
+            dmg_taken: 1.10,
+            shielding: 0.90,
+            ..Default::default()
+        };
+        assert_eq!(nerf.net_summary(), AramBalanceSummary::Nerfed);
+        assert!(nerf.chips().iter().all(|c| !c.is_buff));
+
+        let mixed = AramBalanceBuff {
+            healing: 0.80,
+            tenacity: 1.20,
+            ..Default::default()
+        };
+        assert_eq!(mixed.net_summary(), AramBalanceSummary::Mixed);
+        assert_eq!(AramBalanceBuff::default().net_summary(), AramBalanceSummary::Neutral);
+
+        let conn = Connection::open_in_memory().expect("open in-memory sqlite");
+        init_schema(&conn).expect("init schema");
+        populate_seed_data(&conn).expect("seed data");
+        let engine = MetaEngine {
+            conn: Mutex::new(conn),
+        };
+        let lux = engine.get_hero_stats(99).expect("lux stats");
+        let lux_bal = lux.aram_balance.expect("lux aram balance");
+        assert_eq!(lux_bal.net_summary(), AramBalanceSummary::Nerfed);
+        let lee = engine.get_hero_preview(64).expect("lee sin preview");
+        let lee_bal = lee.aram_balance.expect("lee sin aram balance");
+        assert_eq!(lee_bal.net_summary(), AramBalanceSummary::Buffed);
     }
 }
