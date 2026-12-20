@@ -7,9 +7,14 @@ use anyhow::{Context, Result};
 use reqwest::StatusCode;
 use serde::Deserialize;
 
-use crate::models::{LiveDeathThreat, LiveGameState, LivePlayerEntry, LoadingTeamSide};
+use crate::models::{
+    LiveDeathThreat, LiveGameState, LiveInhibitorTimer, LiveOwnedItem, LivePlayerEntry,
+    LoadingTeamSide,
+};
 
 const LIVE_ALL_GAME_DATA_URL: &str = "https://127.0.0.1:2999/liveclientdata/allgamedata";
+const INHIBITOR_RESPAWN_SECS: f64 = 300.0;
+const INHIBITOR_RESPAWNING_SOON_SECS: f64 = 15.0;
 
 /// Polls the official local Live Client Data API during active games.
 #[derive(Clone)]
@@ -125,15 +130,20 @@ fn into_live_game_state(raw: RawAllGameData) -> LiveGameState {
         .map(|p| p.raw_champion_name.clone())
         .unwrap_or_default();
 
-    let owned_item_ids = matched_player
+    let owned_items: Vec<LiveOwnedItem> = matched_player
         .map(|p| {
             p.items
                 .iter()
-                .map(|item| item.item_id)
-                .filter(|&id| id > 0)
+                .filter(|item| item.item_id > 0)
+                .map(|item| LiveOwnedItem {
+                    item_id: item.item_id,
+                    price: item.price,
+                    consumable: item.consumable,
+                })
                 .collect()
         })
         .unwrap_or_default();
+    let owned_item_ids: Vec<i32> = owned_items.iter().map(|item| item.item_id).collect();
 
     let is_dead = matched_player.map(|p| p.is_dead).unwrap_or(false);
     let respawn_timer = matched_player.map(|p| p.respawn_timer).unwrap_or(0.0);
@@ -242,6 +252,13 @@ fn into_live_game_state(raw: RawAllGameData) -> LiveGameState {
         Vec::new()
     };
 
+    let downed_inhibitors = compute_downed_inhibitors(
+        &raw.events.events,
+        raw.game_data.game_time,
+        &raw.game_data.game_mode,
+        active_team,
+    );
+
     LiveGameState {
         game_mode: raw.game_data.game_mode,
         game_time_secs: raw.game_data.game_time,
@@ -251,13 +268,114 @@ fn into_live_game_state(raw: RawAllGameData) -> LiveGameState {
         level: raw.active_player.level,
         current_gold: raw.active_player.current_gold,
         owned_item_ids,
+        owned_items,
         is_dead,
         respawn_timer,
         game_started_event,
         players,
         active_team,
         death_threats,
+        downed_inhibitors,
     }
+}
+
+fn parse_inhibitor_team_and_lane(raw_name: &str) -> (LoadingTeamSide, &'static str) {
+    let upper = raw_name.trim().to_ascii_uppercase();
+    let team = if upper.contains("_T2_")
+        || upper.contains("T2_")
+        || upper.contains("CHAOS")
+        || upper.contains("RED")
+    {
+        LoadingTeamSide::Red
+    } else {
+        LoadingTeamSide::Blue
+    };
+
+    let lane = if upper.contains("_L1") || upper.contains("_L0") || upper.contains("TOP") {
+        "上"
+    } else if upper.contains("_R1") || upper.contains("_R0") || upper.contains("BOT") {
+        "下"
+    } else if upper.contains("_C1") || upper.contains("_C0") || upper.contains("MID") {
+        "中"
+    } else {
+        ""
+    };
+    (team, lane)
+}
+
+fn compute_downed_inhibitors(
+    events: &[RawLiveEvent],
+    game_time_secs: f64,
+    game_mode: &str,
+    active_team: Option<LoadingTeamSide>,
+) -> Vec<LiveInhibitorTimer> {
+    let mut active_downs: HashMap<String, (f64, bool)> = HashMap::new();
+
+    for ev in events {
+        match ev.event_name.as_str() {
+            "InhibKilled" | "InhibitorKilled" => {
+                let name = ev.inhib_killed.trim();
+                if !name.is_empty() {
+                    active_downs.insert(
+                        name.to_owned(),
+                        (ev.event_time + INHIBITOR_RESPAWN_SECS, false),
+                    );
+                }
+            }
+            "InhibRespawningSoon" | "InhibitorRespawningSoon" => {
+                let name = ev.inhib_respawning_soon.trim();
+                if !name.is_empty() {
+                    active_downs.insert(
+                        name.to_owned(),
+                        (ev.event_time + INHIBITOR_RESPAWNING_SOON_SECS, true),
+                    );
+                }
+            }
+            "InhibRespawned" | "InhibitorRespawned" => {
+                let name = ev.inhib_respawned.trim();
+                if !name.is_empty() {
+                    active_downs.remove(name);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let is_single_lane_mode = game_mode.eq_ignore_ascii_case("ARAM")
+        || game_mode.eq_ignore_ascii_case("KIWI");
+
+    let mut timers = Vec::new();
+    for (raw_name, (respawn_at, soon_event)) in active_downs {
+        let remaining = respawn_at - game_time_secs;
+        if remaining <= 0.5 || !remaining.is_finite() {
+            continue;
+        }
+        let (team, lane) = parse_inhibitor_team_and_lane(&raw_name);
+        let is_ally = active_team
+            .map(|my_team| my_team == team)
+            .unwrap_or(team == LoadingTeamSide::Blue);
+        let side_prefix = if is_ally { "我方" } else { "敌方" };
+        let label = if is_single_lane_mode || lane.is_empty() {
+            format!("{side_prefix}水晶")
+        } else {
+            format!("{side_prefix}{lane}水晶")
+        };
+        timers.push(LiveInhibitorTimer {
+            raw_name,
+            team,
+            is_ally,
+            label,
+            remaining_secs: remaining,
+            respawning_soon: soon_event || remaining <= INHIBITOR_RESPAWNING_SOON_SECS,
+        });
+    }
+
+    timers.sort_by(|a, b| {
+        a.remaining_secs
+            .total_cmp(&b.remaining_secs)
+            .then_with(|| a.raw_name.cmp(&b.raw_name))
+    });
+    timers
 }
 
 fn threat_key_for_player(player: &RawLivePlayer) -> String {
@@ -385,12 +503,20 @@ struct RawLiveEvents {
 struct RawLiveEvent {
     #[serde(rename = "EventName", default)]
     event_name: String,
+    #[serde(rename = "EventTime", default)]
+    event_time: f64,
     #[serde(rename = "KillerName", default)]
     killer_name: String,
     #[serde(rename = "VictimName", default)]
     victim_name: String,
     #[serde(rename = "Assisters", default)]
     assisters: Vec<String>,
+    #[serde(rename = "InhibKilled", default)]
+    inhib_killed: String,
+    #[serde(rename = "InhibRespawningSoon", default)]
+    inhib_respawning_soon: String,
+    #[serde(rename = "InhibRespawned", default)]
+    inhib_respawned: String,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -446,6 +572,10 @@ struct RawLivePlayer {
 struct RawLiveItem {
     #[serde(rename = "itemID")]
     item_id: i32,
+    #[serde(default)]
+    price: u32,
+    #[serde(default)]
+    consumable: bool,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -778,5 +908,69 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn tracks_inhibitor_respawn_timers_including_respawning_soon_and_respawned() {
+        let aram_raw: RawAllGameData = serde_json::from_str(
+            r#"{
+                "activePlayer": {"riotIdGameName": "Hero1", "currentGold": 2650.0},
+                "allPlayers": [
+                    {
+                        "team": "ORDER",
+                        "championName": "亚索",
+                        "rawChampionName": "game_character_displayname_Yasuo",
+                        "riotIdGameName": "Hero1",
+                        "items": [{"itemID": 1038, "price": 1300, "consumable": false}]
+                    }
+                ],
+                "events": {
+                    "Events": [
+                        {"EventName": "InhibKilled", "EventTime": 600.0, "InhibKilled": "Barracks_T2_C1"},
+                        {"EventName": "InhibKilled", "EventTime": 750.0, "InhibKilled": "Barracks_T1_C1"},
+                        {"EventName": "InhibRespawningSoon", "EventTime": 885.0, "InhibRespawningSoon": "Barracks_T2_C1"}
+                    ]
+                },
+                "gameData": {"gameMode": "KIWI", "gameTime": 890.0}
+            }"#,
+        )
+        .expect("parse ARAM inhibitor events");
+
+        let aram_state = into_live_game_state(aram_raw);
+        assert_eq!(aram_state.owned_items.len(), 1);
+        assert_eq!(aram_state.owned_items[0].price, 1300);
+        assert_eq!(aram_state.downed_inhibitors.len(), 2);
+        // Enemy inhib recalibrated to 10s left (soon=true), sorted before ally inhib (160s left).
+        assert_eq!(aram_state.downed_inhibitors[0].label, "敌方水晶");
+        assert!(!aram_state.downed_inhibitors[0].is_ally);
+        assert!(aram_state.downed_inhibitors[0].respawning_soon);
+        assert!((aram_state.downed_inhibitors[0].remaining_secs - 10.0).abs() < 0.01);
+        assert_eq!(aram_state.downed_inhibitors[1].label, "我方水晶");
+        assert!(aram_state.downed_inhibitors[1].is_ally);
+        assert!((aram_state.downed_inhibitors[1].remaining_secs - 160.0).abs() < 0.01);
+
+        // Once InhibRespawned arrives, that inhibitor is cleared while Summoner's Rift lane labels persist.
+        let sr_raw: RawAllGameData = serde_json::from_str(
+            r#"{
+                "activePlayer": {"riotIdGameName": "RedPlayer"},
+                "allPlayers": [
+                    {"team": "CHAOS", "championName": "劫", "riotIdGameName": "RedPlayer"}
+                ],
+                "events": {
+                    "Events": [
+                        {"EventName": "InhibKilled", "EventTime": 1000.0, "InhibKilled": "Barracks_T1_L1"},
+                        {"EventName": "InhibKilled", "EventTime": 1100.0, "InhibKilled": "Barracks_T2_R1"},
+                        {"EventName": "InhibRespawned", "EventTime": 1300.0, "InhibRespawned": "Barracks_T1_L1"}
+                    ]
+                },
+                "gameData": {"gameMode": "CLASSIC", "gameTime": 1320.0}
+            }"#,
+        )
+        .expect("parse SR inhibitor events");
+        let sr_state = into_live_game_state(sr_raw);
+        assert_eq!(sr_state.downed_inhibitors.len(), 1);
+        assert_eq!(sr_state.downed_inhibitors[0].label, "我方下水晶");
+        assert!(sr_state.downed_inhibitors[0].is_ally);
+        assert!((sr_state.downed_inhibitors[0].remaining_secs - 80.0).abs() < 0.01);
     }
 }

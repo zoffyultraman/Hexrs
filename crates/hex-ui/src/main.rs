@@ -6,6 +6,7 @@ mod loading_overlay_view;
 mod lobby_badge_view;
 mod lobby_view;
 mod overlay_view;
+mod review_view;
 mod theme;
 mod tray;
 mod win32;

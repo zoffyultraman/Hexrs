@@ -2,7 +2,9 @@
 
 pub mod app_update;
 pub mod db;
+pub mod economy;
 pub mod icons;
+pub mod personal_stats;
 pub mod reporter;
 pub mod schema;
 pub mod seed;
@@ -21,10 +23,15 @@ pub use db::{
     MetaEngine, SynergyAlert, SynergyRecommendation, TeamDiagnosis, TeamRecommendations,
     AUGMENT_MIN_HERO_SAMPLES,
 };
+pub use economy::{evaluate_economy_reminder, EconomyAlertLevel, EconomyReminder};
 pub use icons::IconCache;
+pub use personal_stats::{
+    now_unix_secs, PersonalAugmentStat, PersonalChampionStat, PersonalHistoryModeFilter,
+    PersonalHistoryStore, PersonalMatchRecord, PersonalReviewSummary, UserPreferences,
+};
 pub use reporter::{EogReporter, ReporterConfig};
 pub use schema::{init_schema, SCHEMA_VERSION};
-pub use seed::{lookup_item_name_zh, populate_seed_data};
+pub use seed::{lookup_item_name_zh, lookup_item_price, populate_seed_data};
 pub use situational::{
     adapt_build_for_situation, analyze_match_threats, build_counter_item_pool_for_hero,
     MatchThreatProfile, OwnHeroContext, SituationalEnemyInput,

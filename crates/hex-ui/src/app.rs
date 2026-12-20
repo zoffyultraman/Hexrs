@@ -9,16 +9,17 @@ use crossbeam_channel::{unbounded, Receiver, Sender};
 use gpui::{div, prelude::*, px, Context, Div, FontWeight, Render, Rgba, Window};
 use hex_core::{
     AppEvent, AppMode, AugmentOfferLayout, ChampSelectState, CoreDiagnostics, CoreHandle,
-    GameWindowMode, GameWindowModeInfo, HeroTier, ItemSetSyncStatus, LiveGameState,
-    LivePlayerEntry, LoadingPlayerSlot, LoadingScreenSnapshot, LoadingTeamSide,
-    PremadeGroupSummary, RatingTitlesConfig, RoiManifest, SummonerRatingStatus,
+    EndOfGameStats, GameWindowMode, GameWindowModeInfo, HeroTier, ItemSetSyncStatus,
+    LiveGameState, LiveInhibitorTimer, LivePlayerEntry, LoadingPlayerSlot, LoadingScreenSnapshot,
+    LoadingTeamSide, PremadeGroupSummary, RatingTitlesConfig, RoiManifest, SummonerRatingStatus,
     SummonerRatingSummary, TeamRatingsSnapshot,
 };
 use hex_data::{
-    spawn_app_update_check, spawn_background_update, AppUpdateConfig, AppUpdateOutcome,
-    AugmentEvaluation, BenchHighlight, BuildItemInfo, DynamicBuildPlan, EogReporter, HeroPreview,
-    HeroStats, IconCache, MetaEngine, TeamRecommendations, UpdateOutcome, UpdaterConfig,
-    DEFAULT_RELEASES_PAGE_URL,
+    evaluate_economy_reminder, now_unix_secs, spawn_app_update_check, spawn_background_update,
+    AppUpdateConfig, AppUpdateOutcome, AugmentEvaluation, BenchHighlight, BuildItemInfo,
+    DynamicBuildPlan, EconomyReminder, EogReporter, HeroPreview, HeroStats, IconCache, MetaEngine,
+    PersonalHistoryModeFilter, PersonalHistoryStore, PersonalMatchRecord, PersonalReviewSummary,
+    TeamRecommendations, UpdateOutcome, UpdaterConfig, UserPreferences, DEFAULT_RELEASES_PAGE_URL,
 };
 use hex_vision::{
     spawn_ocr_environment_probe, LoadingAlignmentTargets, LoadingSlotTarget, OcrEnvironmentStatus,
@@ -38,6 +39,7 @@ use crate::lobby_badge_view::{
 use crate::lobby_view;
 use crate::log_file_path;
 use crate::overlay_view;
+use crate::review_view;
 use crate::theme;
 use crate::tray::{TrayAction, TrayController};
 use crate::win32::{
@@ -53,6 +55,26 @@ const BENCH_HIGHLIGHT_LIMIT: usize = 12;
 const TEAM_RECOMMENDATION_LIMIT: usize = 5;
 const PREVIEW_YASUO_HERO_ID: i32 = 157;
 const TOPMOST_REASSERT_COOLDOWN: Duration = Duration::from_millis(250);
+
+/// Active tab inside the floating utility panel (`diagnostics_open`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FloatingPanelTab {
+    #[default]
+    Diagnostics,
+    PersonalReview,
+}
+
+#[derive(Debug, Clone, Default)]
+struct LastMatchLiveFallback {
+    champion_id: Option<i32>,
+    game_mode: String,
+    kills: u32,
+    deaths: u32,
+    assists: u32,
+    duration_secs: u64,
+    items: Vec<i32>,
+    augments: Vec<i32>,
+}
 
 /// UI-facing client application release check status.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,11 +161,19 @@ pub struct HexrsApp {
     ocr_probe_rx: Receiver<OcrEnvironmentStatus>,
     ocr_probe_in_flight: bool,
     ocr_cmd_copied: bool,
+    pub auto_accept_match: bool,
+    pub auto_accept_count: u32,
     pub auto_sync_item_sets: bool,
     pub item_set_sync_in_flight_hero_id: Option<i32>,
     last_synced_item_set_hero_id: Option<i32>,
     pub item_set_sync_status: Option<ItemSetSyncStatus>,
     pub game_window_mode: GameWindowModeInfo,
+    pub floating_panel_tab: FloatingPanelTab,
+    personal_history: Option<PersonalHistoryStore>,
+    pub personal_review_filter: PersonalHistoryModeFilter,
+    pub personal_review_summary: PersonalReviewSummary,
+    pub confirm_clear_history: bool,
+    last_match_fallback: Option<LastMatchLiveFallback>,
     reporter: EogReporter,
     core_handle: CoreHandle,
     vision: VisionController,
@@ -158,6 +188,7 @@ pub struct HexrsApp {
     last_overlay_sync: Option<(
         Option<WindowRectInfo>,
         OverlayCorner,
+        bool,
         bool,
         bool,
         usize,
@@ -235,12 +266,29 @@ impl HexrsApp {
         spawn_ocr_environment_probe(ocr_probe_tx.clone());
         let reporter = EogReporter::from_env();
 
+        let prefs = UserPreferences::load_default();
+        core_handle.set_auto_accept(prefs.auto_accept_match);
+
+        let personal_history = match PersonalHistoryStore::open_default() {
+            Ok(store) => Some(store),
+            Err(err) => {
+                warn!(error = %err, "failed to open local personal_history.db; personal review disabled");
+                None
+            }
+        };
+        let personal_review_summary = personal_history
+            .as_ref()
+            .map(|s| s.build_review_summary(PersonalHistoryModeFilter::All, 12))
+            .unwrap_or_default();
+
         let mode = core_handle.current_mode();
         let lcu_connected = core_handle.is_lcu_connected();
         let initial_window_mode = core_handle.window_mode();
         if let Some(ref tray_ctrl) = tray {
             tray_ctrl.update_status(mode);
             tray_ctrl.update_corner_label(OverlayCorner::default());
+            tray_ctrl.set_auto_accept_checked(prefs.auto_accept_match);
+            tray_ctrl.set_item_set_sync_checked(prefs.auto_sync_item_sets);
             let (wm_label, wm_click) = format_window_mode_tray_label(&initial_window_mode);
             tray_ctrl.update_window_mode_status(wm_label, wm_click);
         }
@@ -312,11 +360,19 @@ impl HexrsApp {
             ocr_probe_rx,
             ocr_probe_in_flight: true,
             ocr_cmd_copied: false,
-            auto_sync_item_sets: true,
+            auto_accept_match: prefs.auto_accept_match,
+            auto_accept_count: 0,
+            auto_sync_item_sets: prefs.auto_sync_item_sets,
             item_set_sync_in_flight_hero_id: None,
             last_synced_item_set_hero_id: None,
             item_set_sync_status: None,
             game_window_mode: initial_window_mode,
+            floating_panel_tab: FloatingPanelTab::Diagnostics,
+            personal_history,
+            personal_review_filter: PersonalHistoryModeFilter::All,
+            personal_review_summary,
+            confirm_clear_history: false,
+            last_match_fallback: None,
             reporter,
             core_handle,
             vision,
@@ -521,12 +577,27 @@ impl HexrsApp {
                         self.reset_window_sync_cache();
                         dirty = true;
                     }
+                    TrayAction::ToggleAutoAccept => {
+                        self.auto_accept_match = self
+                            .tray
+                            .as_ref()
+                            .map(TrayController::is_auto_accept_checked)
+                            .unwrap_or(!self.auto_accept_match);
+                        self.core_handle.set_auto_accept(self.auto_accept_match);
+                        self.save_user_preferences();
+                        info!(
+                            enabled = self.auto_accept_match,
+                            "auto-accept ready-check toggled via tray"
+                        );
+                        dirty = true;
+                    }
                     TrayAction::ToggleItemSetSync => {
                         self.auto_sync_item_sets = self
                             .tray
                             .as_ref()
                             .map(TrayController::is_item_set_sync_checked)
                             .unwrap_or(!self.auto_sync_item_sets);
+                        self.save_user_preferences();
                         info!(
                             enabled = self.auto_sync_item_sets,
                             "automatic shop item set sync toggled via tray"
@@ -536,6 +607,10 @@ impl HexrsApp {
                                 self.maybe_auto_sync_item_set(hero_id);
                             }
                         }
+                        dirty = true;
+                    }
+                    TrayAction::OpenPersonalReview => {
+                        self.open_personal_review(cx);
                         dirty = true;
                     }
                     TrayAction::ToggleDiagnostics => {
@@ -548,6 +623,7 @@ impl HexrsApp {
                             self.preview_tab_scoreboard = false;
                             self.clear_offered_augment_state();
                             self.diagnostics_open = true;
+                            self.floating_panel_tab = FloatingPanelTab::Diagnostics;
                             if let Some(ref tray_ctrl) = self.tray {
                                 tray_ctrl.set_diagnostics_checked(true);
                             }
@@ -559,6 +635,9 @@ impl HexrsApp {
                                 .as_ref()
                                 .map(TrayController::is_diagnostics_checked)
                                 .unwrap_or(!self.diagnostics_open);
+                            if self.diagnostics_open {
+                                self.floating_panel_tab = FloatingPanelTab::Diagnostics;
+                            }
                         }
                         info!(diagnostics_open = self.diagnostics_open, "diagnostics panel toggled via tray");
                         self.reset_window_sync_cache();
@@ -803,6 +882,8 @@ impl HexrsApp {
     /// Opens the diagnostics panel, clears any active UI previews, and syncs tray check state.
     pub fn open_diagnostics(&mut self, cx: &mut Context<Self>) {
         self.diagnostics_open = true;
+        self.floating_panel_tab = FloatingPanelTab::Diagnostics;
+        self.confirm_clear_history = false;
         self.preview_mode = None;
         self.preview_loading_screen = false;
         self.preview_tab_scoreboard = false;
@@ -812,6 +893,144 @@ impl HexrsApp {
         }
         self.reset_window_sync_cache();
         cx.notify();
+    }
+
+    /// Opens the floating utility window directly on the local personal Hextech review tab.
+    pub fn open_personal_review(&mut self, cx: &mut Context<Self>) {
+        self.diagnostics_open = true;
+        self.floating_panel_tab = FloatingPanelTab::PersonalReview;
+        self.confirm_clear_history = false;
+        self.preview_mode = None;
+        self.preview_loading_screen = false;
+        self.preview_tab_scoreboard = false;
+        self.clear_offered_augment_state();
+        self.refresh_personal_review_summary();
+        if let Some(ref tray_ctrl) = self.tray {
+            tray_ctrl.set_diagnostics_checked(true);
+        }
+        self.reset_window_sync_cache();
+        cx.notify();
+    }
+
+    /// Switches the active tab inside the floating panel between Diagnostics and Personal Review.
+    pub fn set_floating_panel_tab(&mut self, tab: FloatingPanelTab, cx: &mut Context<Self>) {
+        self.floating_panel_tab = tab;
+        self.confirm_clear_history = false;
+        if tab == FloatingPanelTab::PersonalReview {
+            self.refresh_personal_review_summary();
+        }
+        cx.notify();
+    }
+
+    /// Updates the game mode filter on the Personal Review dashboard.
+    pub fn set_personal_review_filter(
+        &mut self,
+        filter: PersonalHistoryModeFilter,
+        cx: &mut Context<Self>,
+    ) {
+        self.personal_review_filter = filter;
+        self.confirm_clear_history = false;
+        self.refresh_personal_review_summary();
+        cx.notify();
+    }
+
+    /// Two-click guarded clear action for local personal match history.
+    pub fn handle_clear_personal_history_click(&mut self, cx: &mut Context<Self>) {
+        if !self.confirm_clear_history {
+            self.confirm_clear_history = true;
+            cx.notify();
+            return;
+        }
+        self.confirm_clear_history = false;
+        if let Some(ref store) = self.personal_history {
+            if let Err(err) = store.clear_all() {
+                warn!(error = %err, "failed to clear personal history store");
+            }
+        }
+        self.refresh_personal_review_summary();
+        cx.notify();
+    }
+
+    /// Toggles automatic ready-check acceptance from UI controls and persists preference.
+    pub fn toggle_auto_accept_match(&mut self, cx: &mut Context<Self>) {
+        self.auto_accept_match = !self.auto_accept_match;
+        self.core_handle.set_auto_accept(self.auto_accept_match);
+        if let Some(ref tray_ctrl) = self.tray {
+            tray_ctrl.set_auto_accept_checked(self.auto_accept_match);
+        }
+        self.save_user_preferences();
+        info!(
+            enabled = self.auto_accept_match,
+            "auto-accept ready-check toggled via panel"
+        );
+        cx.notify();
+    }
+
+    fn save_user_preferences(&self) {
+        let prefs = UserPreferences {
+            auto_accept_match: self.auto_accept_match,
+            auto_sync_item_sets: self.auto_sync_item_sets,
+        };
+        if let Err(err) = prefs.save_default() {
+            warn!(error = %err, "failed to persist user preferences to settings.json");
+        }
+    }
+
+    fn refresh_personal_review_summary(&mut self) {
+        self.personal_review_summary = self
+            .personal_history
+            .as_ref()
+            .map(|s| s.build_review_summary(self.personal_review_filter, 12))
+            .unwrap_or_default();
+    }
+
+    /// Evaluates the live (or preview) fountain gold economy reminder for the in-game corner HUD.
+    pub fn current_economy_reminder(&self) -> Option<EconomyReminder> {
+        if let Some(live) = self.live_game.as_ref() {
+            return Some(evaluate_economy_reminder(live, self.dynamic_build.as_ref()));
+        }
+        if self.preview_mode == Some(AppMode::InGameOverlay) {
+            let preview_live = LiveGameState {
+                game_mode: "KIWI".to_owned(),
+                current_gold: 3450.0,
+                is_dead: true,
+                respawn_timer: 12.0,
+                ..Default::default()
+            };
+            return Some(evaluate_economy_reminder(
+                &preview_live,
+                self.dynamic_build.as_ref(),
+            ));
+        }
+        None
+    }
+
+    /// Returns currently downed inhibitor countdowns from Live API (or preview demo timers).
+    pub fn current_downed_inhibitors(&self) -> Vec<LiveInhibitorTimer> {
+        if let Some(live) = self.live_game.as_ref() {
+            return live.downed_inhibitors.clone();
+        }
+        if self.preview_mode == Some(AppMode::InGameOverlay) {
+            return vec![
+                LiveInhibitorTimer {
+                    raw_name: "Barracks_T2_C1".to_owned(),
+                    team: LoadingTeamSide::Red,
+                    is_ally: false,
+                    label: "敌方水晶".to_owned(),
+                    remaining_secs: 14.0,
+                    respawning_soon: true,
+                },
+                LiveInhibitorTimer {
+                    raw_name: "Barracks_T1_C1".to_owned(),
+                    team: LoadingTeamSide::Blue,
+                    is_ally: true,
+                    label: "我方水晶".to_owned(),
+                    remaining_secs: 208.0,
+                    respawning_soon: false,
+                },
+            ];
+        }
+        Vec::new()
     }
 
     fn apply_ocr_status(&mut self, status: OcrEnvironmentStatus, source: &'static str) -> bool {
@@ -1919,6 +2138,28 @@ impl HexrsApp {
     }
 
     fn clear_in_game_hud_state(&mut self) {
+        if self.active_hero_id.is_some() || self.live_game.is_some() {
+            let live_ref = self.live_game.as_ref();
+            let me = live_ref.and_then(|g| g.players.iter().find(|p| p.is_active_player));
+            self.last_match_fallback = Some(LastMatchLiveFallback {
+                champion_id: self
+                    .active_hero_id
+                    .or_else(|| live_ref.and_then(|g| g.active_champion_id))
+                    .or(self.active_champ_select_hero_id),
+                game_mode: live_ref.map(|g| g.game_mode.clone()).unwrap_or_default(),
+                kills: me.map(|p| p.kills).unwrap_or(0),
+                deaths: me.map(|p| p.deaths).unwrap_or(0),
+                assists: me.map(|p| p.assists).unwrap_or(0),
+                duration_secs: live_ref
+                    .map(|g| g.game_time_secs.max(0.0).round() as u64)
+                    .unwrap_or(0),
+                items: live_ref
+                    .map(|g| g.owned_item_ids.clone())
+                    .unwrap_or_default(),
+                augments: self.owned_augment_ids.clone(),
+            });
+        }
+        self.live_game = None;
         self.owned_augment_ids.clear();
         self.clear_offered_augment_state();
         self.vision.set_loading_targets(None);
@@ -1936,6 +2177,119 @@ impl HexrsApp {
         self.active_hero_icon = None;
         self.item_icons.clear();
         self.last_logged_hud_signature = None;
+    }
+
+    fn record_local_personal_match(&mut self, eog: &EndOfGameStats) {
+        let Some(ref store) = self.personal_history else {
+            return;
+        };
+        let fallback = self.last_match_fallback.take();
+
+        let record = if let Some(ref lp) = eog.local_player {
+            let mut augments = lp.augments.clone();
+            if augments.is_empty() {
+                if let Some(ref fb) = fallback {
+                    augments = fb.augments.clone();
+                }
+            }
+            let mut items = lp.items.clone();
+            if items.is_empty() {
+                if let Some(ref fb) = fallback {
+                    items = fb.items.clone();
+                }
+            }
+            let duration_secs = if eog.game_duration_secs > 0 {
+                eog.game_duration_secs
+            } else {
+                fallback.as_ref().map(|f| f.duration_secs).unwrap_or(0)
+            };
+            let (kills, deaths, assists) =
+                if lp.kills == 0 && lp.deaths == 0 && lp.assists == 0 {
+                    fallback
+                        .as_ref()
+                        .map(|f| (f.kills, f.deaths, f.assists))
+                        .unwrap_or((0, 0, 0))
+                } else {
+                    (lp.kills, lp.deaths, lp.assists)
+                };
+            Some(PersonalMatchRecord {
+                id: 0,
+                played_at_unix: now_unix_secs(),
+                game_mode: if !eog.game_mode.is_empty() {
+                    eog.game_mode.clone()
+                } else {
+                    fallback.as_ref().map(|f| f.game_mode.clone()).unwrap_or_default()
+                },
+                queue_id: eog.queue_id,
+                champion_id: lp.champion_id,
+                win: lp.win,
+                placement: lp.placement,
+                kills,
+                deaths,
+                assists,
+                damage_dealt: lp.damage_dealt,
+                duration_secs,
+                items,
+                augments,
+            })
+        } else if let Some(fb) = fallback {
+            let champ_id = fb.champion_id.unwrap_or(0);
+            let matched = (champ_id > 0)
+                .then(|| eog.participants.iter().find(|p| p.champion_id == champ_id))
+                .flatten();
+            matched.map(|p| PersonalMatchRecord {
+                id: 0,
+                played_at_unix: now_unix_secs(),
+                game_mode: if !eog.game_mode.is_empty() {
+                    eog.game_mode.clone()
+                } else {
+                    fb.game_mode
+                },
+                queue_id: eog.queue_id,
+                champion_id: p.champion_id,
+                win: p.win,
+                placement: p.placement,
+                kills: fb.kills,
+                deaths: fb.deaths,
+                assists: fb.assists,
+                damage_dealt: 0,
+                duration_secs: if eog.game_duration_secs > 0 {
+                    eog.game_duration_secs
+                } else {
+                    fb.duration_secs
+                },
+                items: if !p.items.is_empty() {
+                    p.items.clone()
+                } else {
+                    fb.items
+                },
+                augments: if !p.augments.is_empty() {
+                    p.augments.clone()
+                } else {
+                    fb.augments
+                },
+            })
+        } else {
+            None
+        };
+
+        if let Some(rec) = record {
+            match store.record_match(&rec) {
+                Ok(true) => {
+                    info!(
+                        champion_id = rec.champion_id,
+                        win = rec.win,
+                        augments = rec.augments.len(),
+                        "recorded zero-PII personal match into personal_history.db"
+                    );
+                    self.refresh_personal_review_summary();
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    warn!(error = %err, "failed to persist personal match record");
+                }
+            }
+        }
     }
 
     fn handle_app_event(&mut self, event: AppEvent) {
@@ -1966,6 +2320,7 @@ impl HexrsApp {
                 }
 
                 if next_mode == AppMode::InGameOverlay {
+                    self.last_match_fallback = None;
                     if let Some(live) = self.live_game.clone() {
                         self.refresh_live_game_data(&live);
                     } else {
@@ -2203,9 +2558,11 @@ impl HexrsApp {
                 info!(
                     game_mode = %eog.game_mode,
                     participants = eog.participants.len(),
+                    has_local_player = eog.local_player.is_some(),
                     telemetry_enabled = self.telemetry_enabled,
                     "anonymized end-of-game stats captured"
                 );
+                self.record_local_personal_match(&eog);
                 if self.telemetry_enabled {
                     self.reporter.submit_async(eog);
                 }
@@ -2221,6 +2578,9 @@ impl HexrsApp {
             }
             AppEvent::GameWindowModeUpdated(info) => {
                 self.apply_game_window_mode(info);
+            }
+            AppEvent::AutoAcceptCountUpdated(count) => {
+                self.auto_accept_count = count;
             }
         }
     }
@@ -2645,11 +3005,13 @@ impl HexrsApp {
                     );
                 }
 
+                let has_inhibitor_timers = !self.current_downed_inhibitors().is_empty();
                 let state = (
                     target_rect,
                     self.overlay_corner,
                     visible,
                     self.in_game_hud_collapsed,
+                    has_inhibitor_timers,
                     augment_slot_count,
                     quantized_layout,
                 );
@@ -2734,6 +3096,7 @@ impl HexrsApp {
                             corner: self.overlay_corner,
                             visible,
                             collapsed: self.in_game_hud_collapsed,
+                            has_inhibitor_timers,
                         }
                     };
                     return Some(Win32WindowCommand { hwnd_raw, action });
@@ -3014,6 +3377,179 @@ fn render_diagnostics_panel(app: &HexrsApp, cx: &mut Context<HexrsApp>) -> Div {
         ("已关闭 (可在托盘菜单重新开启)".to_owned(), theme::text_muted())
     };
 
+    let active_tab = app.floating_panel_tab;
+    let total_personal_games = app.personal_review_summary.total_games;
+    let review_tab_label = if total_personal_games > 0 {
+        format!("海克斯复盘 ({total_personal_games})")
+    } else {
+        "海克斯复盘与战绩".to_owned()
+    };
+    let panel_title = match active_tab {
+        FloatingPanelTab::Diagnostics => "Hexrs · 运行诊断与设置",
+        FloatingPanelTab::PersonalReview => "Hexrs · 个人海克斯复盘",
+    };
+
+    let auto_accept_label = if app.auto_accept_match {
+        if app.auto_accept_count > 0 {
+            format!("已开启 (本次已自动接受 {} 次)", app.auto_accept_count)
+        } else {
+            "已开启 (匹配弹出时自动接受)".to_owned()
+        }
+    } else {
+        "已关闭".to_owned()
+    };
+    let auto_accept_color = if app.auto_accept_match {
+        theme::cyan()
+    } else {
+        theme::text_muted()
+    };
+
+    let header = div()
+        .px_3()
+        .py_2()
+        .bg(theme::card_bg())
+        .border_b_1()
+        .border_color(theme::border_subtle())
+        .flex()
+        .items_center()
+        .justify_between()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(theme::gold())
+                        .child(panel_title),
+                )
+                .child(
+                    div()
+                        .px(px(5.0))
+                        .py(px(1.0))
+                        .rounded(px(3.0))
+                        .bg(theme::card_elevated_bg())
+                        .border_1()
+                        .border_color(theme::border_subtle())
+                        .text_size(px(10.0))
+                        .font_family(theme::MONO_FONT)
+                        .text_color(theme::text_secondary())
+                        .child(APP_VERSION),
+                ),
+        )
+        .child(
+            div()
+                .id("close-diagnostics-btn")
+                .cursor_pointer()
+                .px_2()
+                .py(px(2.0))
+                .rounded(px(3.0))
+                .bg(theme::card_elevated_bg())
+                .border_1()
+                .border_color(theme::border_subtle())
+                .hover(|s| s.bg(theme::warning_bg()))
+                .text_xs()
+                .text_color(theme::text_primary())
+                .child("关闭 [×]")
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.close_diagnostics(cx);
+                })),
+        );
+
+    let tab_bar = div()
+        .px_3()
+        .py(px(5.0))
+        .bg(theme::card_bg())
+        .border_b_1()
+        .border_color(theme::border_subtle())
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(
+            div()
+                .id("panel-tab-review")
+                .flex_1()
+                .cursor_pointer()
+                .px_2()
+                .py(px(3.0))
+                .rounded(px(3.0))
+                .bg(if active_tab == FloatingPanelTab::PersonalReview {
+                    theme::gold_dim()
+                } else {
+                    theme::canvas_bg()
+                })
+                .border_1()
+                .border_color(if active_tab == FloatingPanelTab::PersonalReview {
+                    theme::border_gold()
+                } else {
+                    theme::border_subtle()
+                })
+                .hover(|s| s.bg(theme::card_elevated_bg()))
+                .flex()
+                .justify_center()
+                .text_xs()
+                .font_weight(FontWeight::BOLD)
+                .text_color(if active_tab == FloatingPanelTab::PersonalReview {
+                    theme::gold()
+                } else {
+                    theme::text_secondary()
+                })
+                .child(review_tab_label)
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.set_floating_panel_tab(FloatingPanelTab::PersonalReview, cx);
+                })),
+        )
+        .child(
+            div()
+                .id("panel-tab-diagnostics")
+                .flex_1()
+                .cursor_pointer()
+                .px_2()
+                .py(px(3.0))
+                .rounded(px(3.0))
+                .bg(if active_tab == FloatingPanelTab::Diagnostics {
+                    theme::cyan_dim()
+                } else {
+                    theme::canvas_bg()
+                })
+                .border_1()
+                .border_color(if active_tab == FloatingPanelTab::Diagnostics {
+                    theme::border_cyan()
+                } else {
+                    theme::border_subtle()
+                })
+                .hover(|s| s.bg(theme::card_elevated_bg()))
+                .flex()
+                .justify_center()
+                .text_xs()
+                .font_weight(FontWeight::BOLD)
+                .text_color(if active_tab == FloatingPanelTab::Diagnostics {
+                    theme::cyan()
+                } else {
+                    theme::text_secondary()
+                })
+                .child("运行诊断与预览")
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.set_floating_panel_tab(FloatingPanelTab::Diagnostics, cx);
+                })),
+        );
+
+    if active_tab == FloatingPanelTab::PersonalReview {
+        return div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(theme::canvas_bg())
+            .border_1()
+            .border_color(theme::border_gold())
+            .text_color(theme::text_primary())
+            .child(header)
+            .child(tab_bar)
+            .child(review_view::render_personal_review_body(app, cx));
+    }
+
     div()
         .size_full()
         .flex()
@@ -3022,61 +3558,8 @@ fn render_diagnostics_panel(app: &HexrsApp, cx: &mut Context<HexrsApp>) -> Div {
         .border_1()
         .border_color(theme::border_gold())
         .text_color(theme::text_primary())
-        .child(
-            div()
-                .px_3()
-                .py_2()
-                .bg(theme::card_bg())
-                .border_b_1()
-                .border_color(theme::border_subtle())
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(theme::gold())
-                                .child("Hexrs · 运行诊断面板"),
-                        )
-                        .child(
-                            div()
-                                .px(px(5.0))
-                                .py(px(1.0))
-                                .rounded(px(3.0))
-                                .bg(theme::card_elevated_bg())
-                                .border_1()
-                                .border_color(theme::border_subtle())
-                                .text_size(px(10.0))
-                                .font_family(theme::MONO_FONT)
-                                .text_color(theme::text_secondary())
-                                .child(APP_VERSION),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("close-diagnostics-btn")
-                        .cursor_pointer()
-                        .px_2()
-                        .py(px(2.0))
-                        .rounded(px(3.0))
-                        .bg(theme::card_elevated_bg())
-                        .border_1()
-                        .border_color(theme::border_subtle())
-                        .hover(|s| s.bg(theme::warning_bg()))
-                        .text_xs()
-                        .text_color(theme::text_primary())
-                        .child("关闭 [×]")
-                        .on_click(cx.listener(|this, _event, _window, cx| {
-                            this.close_diagnostics(cx);
-                        })),
-                ),
-        )
+        .child(header)
+        .child(tab_bar)
         .child(
             div()
                 .id("diagnostics-scroll")
@@ -3158,6 +3641,45 @@ fn render_diagnostics_panel(app: &HexrsApp, cx: &mut Context<HexrsApp>) -> Div {
                             window_mode_label,
                             window_mode_color,
                         ))
+                        .child(diag_row_colored(
+                            "自动接受对局",
+                            auto_accept_label,
+                            auto_accept_color,
+                        ))
+                        .child(
+                            div()
+                                .id("toggle-auto-accept-panel-btn")
+                                .mt(px(2.0))
+                                .cursor_pointer()
+                                .px_2()
+                                .py(px(3.0))
+                                .rounded(px(3.0))
+                                .bg(theme::card_elevated_bg())
+                                .border_1()
+                                .border_color(if app.auto_accept_match {
+                                    theme::border_cyan()
+                                } else {
+                                    theme::border_subtle()
+                                })
+                                .hover(|s| s.bg(theme::bg_highlight()))
+                                .flex()
+                                .justify_center()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if app.auto_accept_match {
+                                    theme::cyan()
+                                } else {
+                                    theme::text_secondary()
+                                })
+                                .child(if app.auto_accept_match {
+                                    "关闭自动接受对局"
+                                } else {
+                                    "开启自动接受对局"
+                                })
+                                .on_click(cx.listener(|this, _event, _window, cx| {
+                                    this.toggle_auto_accept_match(cx);
+                                })),
+                        )
                         .child(diag_row_colored(
                             "商店出装同步",
                             item_set_label,

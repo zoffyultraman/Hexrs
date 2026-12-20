@@ -16,9 +16,9 @@ use tracing::{debug, info, warn};
 use crate::lcu::{CurrentSummonerIdentity, GameflowSessionSnapshot, LcuClient, LcuWsEvent};
 use crate::live::LiveClient;
 use crate::models::{
-    AppEvent, AppMode, ChampSelectState, GameWindowModeInfo, ItemSetSyncRequest, ItemSetSyncStatus,
-    LiveGameState, LoadingPlayerSlot, LoadingScreenSnapshot, LoadingTeamSide, RatingTitlesConfig,
-    TeamSlot,
+    AppEvent, AppMode, ChampSelectState, EndOfGameStats, GameWindowModeInfo, ItemSetSyncRequest,
+    ItemSetSyncStatus, LiveGameState, LoadingPlayerSlot, LoadingScreenSnapshot, LoadingTeamSide,
+    RatingTitlesConfig, TeamSlot,
 };
 use crate::player_rating::{analyze_team_ratings, MatchFetchResult};
 use crate::process::{
@@ -48,6 +48,8 @@ pub struct CoreDiagnostics {
     pub is_elevated: bool,
     pub lcu_diagnostic: Option<String>,
     pub window_mode: GameWindowModeInfo,
+    pub auto_accept_enabled: bool,
+    pub auto_accept_count: u32,
 }
 
 #[derive(Debug, Default)]
@@ -59,11 +61,14 @@ struct CoreSharedState {
     live_api_active: bool,
     last_lcu_error: Option<String>,
     window_mode: GameWindowModeInfo,
+    auto_accept_enabled: bool,
+    auto_accept_count: u32,
 }
 
 enum CoreCommand {
     SyncItemSet(ItemSetSyncRequest),
     RefreshWindowMode,
+    SetAutoAccept(bool),
 }
 
 /// Control handle for querying core state and cleanly shutting down the background service.
@@ -141,6 +146,8 @@ impl CoreHandle {
                     is_elevated: guard.snapshot.is_elevated,
                     lcu_diagnostic,
                     window_mode: guard.window_mode.clone(),
+                    auto_accept_enabled: guard.auto_accept_enabled,
+                    auto_accept_count: guard.auto_accept_count,
                 }
             })
             .unwrap_or_default()
@@ -162,6 +169,14 @@ impl CoreHandle {
     /// Queues an immediate re-check of League's display `WindowMode` (`game.cfg` + LCU game-settings).
     pub fn refresh_window_mode(&self) {
         let _ = self.cmd_tx.send(CoreCommand::RefreshWindowMode);
+    }
+
+    /// Enables or disables automatic ready-check acceptance in the background coordinator.
+    pub fn set_auto_accept(&self, enabled: bool) {
+        if let Ok(mut guard) = self.shared.write() {
+            guard.auto_accept_enabled = enabled;
+        }
+        let _ = self.cmd_tx.send(CoreCommand::SetAutoAccept(enabled));
     }
 
     /// Signals the background Tokio runtime to stop and joins its worker thread.
@@ -242,6 +257,8 @@ struct CoordinatorChannels {
     local_identity_tx: mpsc::UnboundedSender<Option<CurrentSummonerIdentity>>,
     window_mode_tx: mpsc::UnboundedSender<GameWindowModeInfo>,
     item_set_result_tx: mpsc::UnboundedSender<ItemSetSyncStatus>,
+    auto_accept_result_tx: mpsc::UnboundedSender<bool>,
+    eog_fallback_tx: mpsc::UnboundedSender<Option<EndOfGameStats>>,
 }
 
 struct CoordinatorState {
@@ -264,6 +281,13 @@ struct CoordinatorState {
     window_mode: GameWindowModeInfo,
     window_mode_probe_in_flight: bool,
     window_mode_force_emit: bool,
+    auto_accept_enabled: bool,
+    auto_accept_in_flight: bool,
+    last_auto_accept_at: Option<Instant>,
+    auto_accept_count: u32,
+    eog_fetch_in_flight: bool,
+    last_eog_fingerprint: Option<u64>,
+    last_eog_emitted_at: Option<Instant>,
     last_ally_puuids: Vec<String>,
     last_champ_select_allies: Vec<LoadingPlayerSlot>,
     loading_session: Option<GameflowSessionSnapshot>,
@@ -309,6 +333,13 @@ impl CoordinatorState {
             window_mode: GameWindowModeInfo::default(),
             window_mode_probe_in_flight: false,
             window_mode_force_emit: false,
+            auto_accept_enabled: true,
+            auto_accept_in_flight: false,
+            last_auto_accept_at: None,
+            auto_accept_count: 0,
+            eog_fetch_in_flight: false,
+            last_eog_fingerprint: None,
+            last_eog_emitted_at: None,
             last_ally_puuids: Vec::new(),
             last_champ_select_allies: Vec::new(),
             loading_session: None,
@@ -359,6 +390,8 @@ impl CoordinatorState {
             guard.live_api_active = self.live_api_active;
             guard.last_lcu_error = self.last_lcu_error.clone();
             guard.window_mode = self.window_mode.clone();
+            guard.auto_accept_enabled = self.auto_accept_enabled;
+            guard.auto_accept_count = self.auto_accept_count;
         }
 
         if mode_changed {
@@ -601,6 +634,8 @@ impl CoordinatorState {
                             });
                         }
                     }
+                } else if phase == "ReadyCheck" {
+                    self.trigger_ready_check_poll_and_accept(channels);
                 } else if is_loading_phase(&phase) {
                     self.clear_champ_select_state();
                     if !self.live_match_started {
@@ -612,6 +647,9 @@ impl CoordinatorState {
                     self.first_live_game_time = None;
                     self.clear_loading_screen();
                     self.clear_match_roster();
+                    if is_eog_phase(&phase) {
+                        self.trigger_eog_fallback_fetch(channels);
+                    }
                 }
             }
             LcuWsEvent::GameflowSessionUpdated(session) => {
@@ -731,7 +769,13 @@ impl CoordinatorState {
                 self.clear_champ_select_state();
             }
             LcuWsEvent::EndOfGameCaptured(stats) => {
-                let _ = self.event_tx.send(AppEvent::EndOfGameCaptured(stats));
+                self.emit_eog_stats_deduped(stats);
+            }
+            LcuWsEvent::ReadyCheckUpdated {
+                state,
+                player_response,
+            } => {
+                self.maybe_trigger_auto_accept(&state, &player_response, channels);
             }
         }
 
@@ -768,6 +812,9 @@ impl CoordinatorState {
                             synced = true;
                         }
                     }
+                    Some("ReadyCheck") => {
+                        self.trigger_ready_check_poll_and_accept(channels);
+                    }
                     Some(phase) if is_loading_phase(phase) => {
                         if self.in_champ_select {
                             self.handle_ws_event(LcuWsEvent::ChampSelectEnded, channels);
@@ -782,6 +829,9 @@ impl CoordinatorState {
                         self.first_live_game_time = None;
                         self.clear_loading_screen();
                         self.clear_match_roster();
+                        if is_eog_phase(phase) {
+                            self.trigger_eog_fallback_fetch(channels);
+                        }
                         if self.in_champ_select {
                             self.handle_ws_event(LcuWsEvent::ChampSelectEnded, channels);
                             synced = true;
@@ -1390,11 +1440,158 @@ impl CoordinatorState {
         }
     }
 
+    fn maybe_trigger_auto_accept(
+        &mut self,
+        ready_state: &str,
+        player_response: &str,
+        channels: &CoordinatorChannels,
+    ) {
+        if !self.auto_accept_enabled
+            || !ready_state.eq_ignore_ascii_case("InProgress")
+            || !player_response.eq_ignore_ascii_case("None")
+            || self.auto_accept_in_flight
+        {
+            return;
+        }
+        if self
+            .last_auto_accept_at
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(1500))
+        {
+            return;
+        }
+        let Some(client) = self.active_lcu.clone() else {
+            return;
+        };
+        self.auto_accept_in_flight = true;
+        self.last_auto_accept_at = Some(Instant::now());
+        let tx = channels.auto_accept_result_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let ok = match client.accept_ready_check().await {
+                Ok(()) => true,
+                Err(err) => {
+                    debug!(error = %err, "auto-accept ready-check request failed");
+                    false
+                }
+            };
+            let _ = tx.send(ok);
+        });
+    }
+
+    fn trigger_ready_check_poll_and_accept(&mut self, channels: &CoordinatorChannels) {
+        if !self.auto_accept_enabled || self.auto_accept_in_flight {
+            return;
+        }
+        if self
+            .last_auto_accept_at
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(1500))
+        {
+            return;
+        }
+        let Some(client) = self.active_lcu.clone() else {
+            return;
+        };
+        self.auto_accept_in_flight = true;
+        self.last_auto_accept_at = Some(Instant::now());
+        let tx = channels.auto_accept_result_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let ok = match client.get_ready_check().await {
+                Ok(Some((state, response)))
+                    if state.eq_ignore_ascii_case("InProgress")
+                        && response.eq_ignore_ascii_case("None") =>
+                {
+                    client.accept_ready_check().await.is_ok()
+                }
+                _ => false,
+            };
+            let _ = tx.send(ok);
+        });
+    }
+
+    fn handle_auto_accept_finished(&mut self, accepted: bool) {
+        self.auto_accept_in_flight = false;
+        if accepted {
+            self.auto_accept_count = self.auto_accept_count.saturating_add(1);
+            info!(
+                auto_accept_count = self.auto_accept_count,
+                "auto-accepted League matchmaking ready-check"
+            );
+            if let Ok(mut guard) = self.shared.write() {
+                guard.auto_accept_count = self.auto_accept_count;
+            }
+            let _ = self
+                .event_tx
+                .send(AppEvent::AutoAcceptCountUpdated(self.auto_accept_count));
+        }
+    }
+
+    fn emit_eog_stats_deduped(&mut self, stats: EndOfGameStats) {
+        if stats.participants.is_empty() && stats.local_player.is_none() {
+            return;
+        }
+        if stats.match_fingerprint > 0
+            && self.last_eog_fingerprint == Some(stats.match_fingerprint)
+        {
+            debug!("ignoring duplicate EOG stats block for same match");
+            return;
+        }
+        if stats.match_fingerprint == 0
+            && self
+                .last_eog_emitted_at
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(20))
+        {
+            debug!("ignoring duplicate zero-fingerprint EOG stats block within 20s");
+            return;
+        }
+        if stats.match_fingerprint > 0 {
+            self.last_eog_fingerprint = Some(stats.match_fingerprint);
+        }
+        self.last_eog_emitted_at = Some(Instant::now());
+        let _ = self.event_tx.send(AppEvent::EndOfGameCaptured(stats));
+    }
+
+    fn trigger_eog_fallback_fetch(&mut self, channels: &CoordinatorChannels) {
+        if self.eog_fetch_in_flight {
+            return;
+        }
+        if self
+            .last_eog_emitted_at
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(15))
+        {
+            return;
+        }
+        let Some(client) = self.active_lcu.clone() else {
+            return;
+        };
+        self.eog_fetch_in_flight = true;
+        let tx = channels.eog_fallback_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            let stats = client.get_eog_stats_block().await.ok().flatten();
+            let _ = tx.send(stats);
+        });
+    }
+
+    fn handle_eog_fallback_resolved(&mut self, stats: Option<EndOfGameStats>) {
+        self.eog_fetch_in_flight = false;
+        if let Some(s) = stats {
+            self.emit_eog_stats_deduped(s);
+        }
+    }
+
     fn handle_core_command(&mut self, cmd: CoreCommand, channels: &CoordinatorChannels) {
         match cmd {
             CoreCommand::RefreshWindowMode => {
                 self.window_mode_force_emit = true;
                 self.trigger_window_mode_probe(channels);
+            }
+            CoreCommand::SetAutoAccept(enabled) => {
+                self.auto_accept_enabled = enabled;
+                if let Ok(mut guard) = self.shared.write() {
+                    guard.auto_accept_enabled = enabled;
+                }
+                info!(enabled, "auto-accept ready-check setting updated");
             }
             CoreCommand::SyncItemSet(req) => {
                 let Some(client) = self.active_lcu.clone() else {
@@ -1509,6 +1706,10 @@ impl CoordinatorState {
 
 fn is_loading_phase(phase: &str) -> bool {
     matches!(phase, "GameStart" | "InProgress" | "Reconnect")
+}
+
+fn is_eog_phase(phase: &str) -> bool {
+    matches!(phase, "EndOfGame" | "PreEndOfGame" | "WaitingForStats")
 }
 
 fn is_post_or_lobby_phase(phase: &str) -> bool {
@@ -1840,6 +2041,9 @@ async fn run_coordinator(
     let (window_mode_tx, mut window_mode_rx) = mpsc::unbounded_channel::<GameWindowModeInfo>();
     let (item_set_result_tx, mut item_set_result_rx) =
         mpsc::unbounded_channel::<ItemSetSyncStatus>();
+    let (auto_accept_result_tx, mut auto_accept_result_rx) = mpsc::unbounded_channel::<bool>();
+    let (eog_fallback_tx, mut eog_fallback_rx) =
+        mpsc::unbounded_channel::<Option<EndOfGameStats>>();
     let (champ_poll_tx, mut champ_poll_rx) = mpsc::unbounded_channel::<ChampPollOutcome>();
     let (live_poll_tx, mut live_poll_rx) =
         mpsc::unbounded_channel::<Result<Option<LiveGameState>>>();
@@ -1854,6 +2058,8 @@ async fn run_coordinator(
         local_identity_tx,
         window_mode_tx,
         item_set_result_tx,
+        auto_accept_result_tx,
+        eog_fallback_tx,
     };
 
     let mut state = CoordinatorState::new(event_tx.clone(), shared);
@@ -1988,6 +2194,12 @@ async fn run_coordinator(
                     .event_tx
                     .send(AppEvent::ItemSetSyncCompleted(item_set_status));
             }
+            Some(accepted) = auto_accept_result_rx.recv() => {
+                state.handle_auto_accept_finished(accepted);
+            }
+            Some(eog_stats) = eog_fallback_rx.recv() => {
+                state.handle_eog_fallback_resolved(eog_stats);
+            }
             Some(cmd) = cmd_rx.recv() => {
                 state.handle_core_command(cmd, &channels);
             }
@@ -2054,6 +2266,8 @@ mod tests {
         let (local_identity_tx, _local_identity_rx) = mpsc::unbounded_channel();
         let (window_mode_tx, _window_mode_rx) = mpsc::unbounded_channel();
         let (item_set_result_tx, _item_set_result_rx) = mpsc::unbounded_channel();
+        let (auto_accept_result_tx, _auto_accept_result_rx) = mpsc::unbounded_channel();
+        let (eog_fallback_tx, _eog_fallback_rx) = mpsc::unbounded_channel();
         CoordinatorChannels {
             ws_event_tx,
             gameflow_tx,
@@ -2064,6 +2278,8 @@ mod tests {
             local_identity_tx,
             window_mode_tx,
             item_set_result_tx,
+            auto_accept_result_tx,
+            eog_fallback_tx,
         }
     }
 

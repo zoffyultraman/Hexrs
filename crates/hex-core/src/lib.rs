@@ -15,11 +15,12 @@ pub use lcu::{
 pub use live::LiveClient;
 pub use models::{
     AppEvent, AppMode, AspectRoiPreset, AugmentOfferLayout, ChampSelectState,
-    EndOfGameParticipant, EndOfGameStats, GameWindowMode, GameWindowModeInfo, HeroTier,
-    ItemSetBlockInput, ItemSetSyncRequest, ItemSetSyncStatus, LiveDeathThreat, LiveGameState,
-    LivePlayerEntry, LoadingPlayerSlot, LoadingScreenSnapshot, LoadingTeamSide,
-    PremadeGroupSummary, RatingTierRule, RatingTitlesConfig, RoiManifest, RoiRect,
-    SummonerRatingStatus, SummonerRatingSummary, TeamRatingsSnapshot, TeamSlot,
+    EndOfGameLocalPlayer, EndOfGameParticipant, EndOfGameStats, GameWindowMode,
+    GameWindowModeInfo, HeroTier, ItemSetBlockInput, ItemSetSyncRequest, ItemSetSyncStatus,
+    LiveDeathThreat, LiveGameState, LiveInhibitorTimer, LiveOwnedItem, LivePlayerEntry,
+    LoadingPlayerSlot, LoadingScreenSnapshot, LoadingTeamSide, PremadeGroupSummary,
+    RatingTierRule, RatingTitlesConfig, RoiManifest, RoiRect, SummonerRatingStatus,
+    SummonerRatingSummary, TeamRatingsSnapshot, TeamSlot,
 };
 pub use player_rating::{
     analyze_team_ratings, is_valid_kiwi_match, score_single_match_performance, MatchFetchResult,

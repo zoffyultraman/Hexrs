@@ -29,8 +29,8 @@ use tokio_tungstenite::{connect_async_tls_with_config, Connector};
 use tracing::{debug, warn};
 
 use crate::models::{
-    ChampSelectState, EndOfGameParticipant, EndOfGameStats, ItemSetSyncRequest, LoadingPlayerSlot,
-    TeamSlot,
+    ChampSelectState, EndOfGameLocalPlayer, EndOfGameParticipant, EndOfGameStats,
+    ItemSetSyncRequest, LoadingPlayerSlot, TeamSlot,
 };
 use crate::player_rating::{
     is_valid_kiwi_match, MatchFetchResult, NormalizedMatch, NormalizedParticipant,
@@ -45,6 +45,7 @@ const EVENT_SUBSET_CHAMPIONS_LEGACY: &str =
 const EVENT_EOG_STATS: &str = "OnJsonApiEvent_lol-end-of-game_v1_eog-stats-block";
 const EVENT_GAMEFLOW_PHASE: &str = "OnJsonApiEvent_lol-gameflow_v1_gameflow-phase";
 const EVENT_GAMEFLOW_SESSION: &str = "OnJsonApiEvent_lol-gameflow_v1_session";
+const EVENT_READY_CHECK: &str = "OnJsonApiEvent_lol-matchmaking_v1_ready-check";
 
 /// Fixed UID managed exclusively by Hexrs inside LCU custom item sets so user pages stay untouched.
 pub const HEXRS_ITEM_SET_UID: &str = "hexrs-auto-build-v1";
@@ -80,6 +81,10 @@ pub enum LcuWsEvent {
     SubsetChampionsUpdated(Vec<i32>),
     ChampSelectEnded,
     EndOfGameCaptured(EndOfGameStats),
+    ReadyCheckUpdated {
+        state: String,
+        player_response: String,
+    },
 }
 
 /// REST and WebSocket client for the local League Client UX (`LeagueClientUx.exe`).
@@ -162,6 +167,34 @@ impl LcuClient {
         resp.error_for_status()
             .with_context(|| format!("LCU PUT {path} returned error status"))?;
         Ok(())
+    }
+
+    async fn post_empty(&self, path: &str) -> Result<()> {
+        let resp = self
+            .http
+            .post(self.rest_url(path))
+            .header(AUTHORIZATION, &self.auth_header)
+            .send()
+            .await
+            .with_context(|| format!("LCU POST {path} failed"))?;
+
+        resp.error_for_status()
+            .with_context(|| format!("LCU POST {path} returned error status"))?;
+        Ok(())
+    }
+
+    /// Queries `/lol-matchmaking/v1/ready-check` returning `(state, playerResponse)` when active.
+    pub async fn get_ready_check(&self) -> Result<Option<(String, String)>> {
+        let raw = self
+            .get_json::<RawReadyCheck>("/lol-matchmaking/v1/ready-check")
+            .await?;
+        Ok(raw.map(|r| (r.state, r.player_response)))
+    }
+
+    /// Accepts an active matchmaking ready-check via `POST /lol-matchmaking/v1/ready-check/accept`.
+    pub async fn accept_ready_check(&self) -> Result<()> {
+        self.post_empty("/lol-matchmaking/v1/ready-check/accept")
+            .await
     }
 
     /// Queries `/lol-champ-select/v1/session`. Returns `Ok(None)` when not in champ select.
@@ -474,6 +507,7 @@ impl LcuClient {
             EVENT_EOG_STATS,
             EVENT_GAMEFLOW_PHASE,
             EVENT_GAMEFLOW_SESSION,
+            EVENT_READY_CHECK,
         ] {
             let sub_frame = format!(r#"[5, "{topic}"]"#);
             write
@@ -668,6 +702,25 @@ pub fn parse_wamp_event(text: &str) -> Option<LcuWsEvent> {
                 }
             }
         }
+        EVENT_READY_CHECK => {
+            if envelope.event_type.eq_ignore_ascii_case("Delete") {
+                Some(LcuWsEvent::ReadyCheckUpdated {
+                    state: "None".to_owned(),
+                    player_response: "None".to_owned(),
+                })
+            } else {
+                match serde_json::from_value::<RawReadyCheck>(envelope.data) {
+                    Ok(raw) => Some(LcuWsEvent::ReadyCheckUpdated {
+                        state: raw.state,
+                        player_response: raw.player_response,
+                    }),
+                    Err(err) => {
+                        warn!(error = %err, "failed to deserialize LCU WS ready-check payload");
+                        None
+                    }
+                }
+            }
+        }
         _ => None,
     }
 }
@@ -754,8 +807,95 @@ fn into_champ_select_state(raw: RawChampSelectSession) -> ChampSelectState {
     }
 }
 
+fn extract_eog_items(player: &RawEogPlayer) -> Vec<i32> {
+    if !player.items.is_empty() {
+        player
+            .items
+            .iter()
+            .flatten()
+            .copied()
+            .filter(|&id| id > 0)
+            .collect()
+    } else {
+        extract_numbered_stat_ids(&player.stats, "ITEM", 0..=6)
+    }
+}
+
+fn extract_eog_augments(player: &RawEogPlayer) -> Vec<i32> {
+    if !player.augments.is_empty() {
+        player
+            .augments
+            .iter()
+            .flatten()
+            .copied()
+            .filter(|&id| id > 0)
+            .collect()
+    } else {
+        let mut augs = extract_numbered_stat_ids(&player.stats, "PLAYER_AUGMENT_", 1..=4);
+        if augs.is_empty() {
+            augs = extract_numbered_stat_ids(&player.stats, "AUGMENT_", 1..=4);
+        }
+        augs
+    }
+}
+
+fn build_eog_local_player(
+    player: &RawEogPlayer,
+    team_win_fallback: bool,
+) -> EndOfGameLocalPlayer {
+    let win = stat_bool(&player.stats, "WIN").unwrap_or(team_win_fallback);
+    let placement = player
+        .subteam_placement
+        .or_else(|| stat_u8(&player.stats, "SUBTEAM_PLACEMENT"))
+        .or_else(|| stat_u8(&player.stats, "PLACEMENT"))
+        .unwrap_or(if win { 1 } else { 2 });
+    let kills = stat_i64(&player.stats, "CHAMPIONS_KILLED")
+        .or_else(|| stat_i64(&player.stats, "KILLS"))
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(0);
+    let deaths = stat_i64(&player.stats, "NUM_DEATHS")
+        .or_else(|| stat_i64(&player.stats, "DEATHS"))
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(0);
+    let assists = stat_i64(&player.stats, "ASSISTS")
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(0);
+    let damage_dealt = stat_i64(&player.stats, "TOTAL_DAMAGE_DEALT_TO_CHAMPIONS")
+        .and_then(|v| u64::try_from(v).ok())
+        .unwrap_or(0);
+
+    EndOfGameLocalPlayer {
+        champion_id: player.champion_id,
+        placement,
+        win,
+        kills,
+        deaths,
+        assists,
+        damage_dealt,
+        items: extract_eog_items(player),
+        augments: extract_eog_augments(player),
+    }
+}
+
 fn into_eog_stats(raw: RawEogStatsBlock) -> EndOfGameStats {
     let mut participants = Vec::new();
+    let mut local_player: Option<EndOfGameLocalPlayer> = None;
+    let mut fallback_champ_match: Option<EndOfGameLocalPlayer> = None;
+    let mut fallback_champ_matches: usize = 0;
+
+    let mut team_win_by_id: HashMap<i32, bool> = HashMap::new();
+    for team in raw.teams.iter().flatten() {
+        if team.team_id > 0 {
+            team_win_by_id.insert(team.team_id, team.is_winning_team);
+        }
+    }
+
+    if let Some(ref lp) = raw.local_player {
+        if lp.champion_id > 0 {
+            let team_win = team_win_by_id.get(&lp.team_id).copied().unwrap_or(false);
+            local_player = Some(build_eog_local_player(lp, team_win));
+        }
+    }
 
     for team in raw.teams.into_iter().flatten() {
         for player in team.players.into_iter().flatten() {
@@ -766,33 +906,25 @@ fn into_eog_stats(raw: RawEogStatsBlock) -> EndOfGameStats {
                 .or_else(|| stat_u8(&player.stats, "PLACEMENT"))
                 .unwrap_or(if win { 1 } else { 2 });
 
-            let items: Vec<i32> = if !player.items.is_empty() {
-                player
-                    .items
-                    .into_iter()
-                    .flatten()
-                    .filter(|&id| id > 0)
-                    .collect()
-            } else {
-                extract_numbered_stat_ids(&player.stats, "ITEM", 0..=6)
-            };
-
-            let augments: Vec<i32> = if !player.augments.is_empty() {
-                player
-                    .augments
-                    .into_iter()
-                    .flatten()
-                    .filter(|&id| id > 0)
-                    .collect()
-            } else {
-                let mut augs = extract_numbered_stat_ids(&player.stats, "PLAYER_AUGMENT_", 1..=4);
-                if augs.is_empty() {
-                    augs = extract_numbered_stat_ids(&player.stats, "AUGMENT_", 1..=4);
-                }
-                augs
-            };
+            let items = extract_eog_items(&player);
+            let augments = extract_eog_augments(&player);
 
             if player.champion_id > 0 {
+                if local_player.is_none() && player.is_local_player {
+                    local_player = Some(build_eog_local_player(&player, team.is_winning_team));
+                } else if local_player.is_none()
+                    && raw.champion_id > 0
+                    && player.champion_id == raw.champion_id
+                {
+                    fallback_champ_matches += 1;
+                    if fallback_champ_matches == 1 {
+                        fallback_champ_match =
+                            Some(build_eog_local_player(&player, team.is_winning_team));
+                    } else {
+                        fallback_champ_match = None;
+                    }
+                }
+
                 participants.push(EndOfGameParticipant {
                     champion_id: player.champion_id,
                     placement,
@@ -804,10 +936,17 @@ fn into_eog_stats(raw: RawEogStatsBlock) -> EndOfGameStats {
         }
     }
 
+    if local_player.is_none() {
+        local_player = fallback_champ_match;
+    }
+
     EndOfGameStats {
         game_mode: raw.game_mode,
         queue_id: raw.queue_id,
+        game_duration_secs: raw.game_length,
         participants,
+        local_player,
+        match_fingerprint: raw.game_id,
     }
 }
 
@@ -1214,14 +1353,32 @@ struct RawGameflowMap {
     game_mode: String,
 }
 
-/// Private EOG DTO deliberately omitting all PII fields (`summonerName`, `riotId`, `puuid`, `gameId`, etc.).
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct RawReadyCheck {
+    #[serde(deserialize_with = "deserialize_null_default")]
+    state: String,
+    #[serde(rename = "playerResponse", deserialize_with = "deserialize_null_default")]
+    player_response: String,
+}
+
+/// Private EOG DTO deliberately omitting all PII fields (`summonerName`, `riotId`, `puuid`, etc.).
+/// `game_id` is used strictly in memory for event deduplication and is never serialized or persisted.
 #[derive(Debug, Deserialize, Default)]
 #[serde(default)]
 struct RawEogStatsBlock {
+    #[serde(rename = "gameId", deserialize_with = "deserialize_null_default")]
+    game_id: u64,
+    #[serde(rename = "gameLength", deserialize_with = "deserialize_null_default")]
+    game_length: u64,
+    #[serde(rename = "championId", deserialize_with = "deserialize_null_default")]
+    champion_id: i32,
     #[serde(rename = "gameMode", deserialize_with = "deserialize_null_default")]
     game_mode: String,
     #[serde(rename = "queueId")]
     queue_id: Option<i32>,
+    #[serde(rename = "localPlayer")]
+    local_player: Option<RawEogPlayer>,
     #[serde(deserialize_with = "deserialize_null_default")]
     teams: Vec<Option<RawEogTeam>>,
 }
@@ -1229,6 +1386,8 @@ struct RawEogStatsBlock {
 #[derive(Debug, Deserialize, Default)]
 #[serde(default)]
 struct RawEogTeam {
+    #[serde(rename = "teamId", deserialize_with = "deserialize_null_default")]
+    team_id: i32,
     #[serde(rename = "isWinningTeam", deserialize_with = "deserialize_null_default")]
     is_winning_team: bool,
     #[serde(deserialize_with = "deserialize_null_default")]
@@ -1240,6 +1399,10 @@ struct RawEogTeam {
 struct RawEogPlayer {
     #[serde(rename = "championId", deserialize_with = "deserialize_null_default")]
     champion_id: i32,
+    #[serde(rename = "teamId", deserialize_with = "deserialize_null_default")]
+    team_id: i32,
+    #[serde(rename = "isLocalPlayer", deserialize_with = "deserialize_null_default")]
+    is_local_player: bool,
     #[serde(rename = "subteamPlacement")]
     subteam_placement: Option<u8>,
     #[serde(deserialize_with = "deserialize_null_default")]
@@ -1592,5 +1755,36 @@ mod tests {
             parse_lcu_game_settings_window_mode(&serde_json::json!({"HUD": {"Scale": 1.0}})),
             None
         );
+    }
+
+    #[test]
+    fn parses_ready_check_and_eog_local_player_without_pii() {
+        let rc_frame = r#"[8,"OnJsonApiEvent_lol-matchmaking_v1_ready-check",{"eventType":"Update","data":{"state":"InProgress","playerResponse":"None"}}]"#;
+        match parse_wamp_event(rc_frame) {
+            Some(LcuWsEvent::ReadyCheckUpdated {
+                state,
+                player_response,
+            }) => {
+                assert_eq!(state, "InProgress");
+                assert_eq!(player_response, "None");
+            }
+            other => panic!("unexpected ready-check event: {other:?}"),
+        }
+
+        let eog_frame = r#"[8,"OnJsonApiEvent_lol-end-of-game_v1_eog-stats-block",{"eventType":"Create","data":{"gameId":424242,"gameLength":915,"championId":157,"gameMode":"KIWI","queueId":2400,"localPlayer":{"championId":157,"teamId":100,"stats":{"WIN":1,"CHAMPIONS_KILLED":11,"NUM_DEATHS":4,"ASSISTS":14,"TOTAL_DAMAGE_DEALT_TO_CHAMPIONS":38200,"ITEM0":6672,"ITEM1":3031,"PLAYER_AUGMENT_1":1003,"PLAYER_AUGMENT_2":1022}},"teams":[{"teamId":100,"isWinningTeam":true,"players":[{"championId":157,"isLocalPlayer":true,"stats":{"WIN":1}}]}]}}]"#;
+        match parse_wamp_event(eog_frame) {
+            Some(LcuWsEvent::EndOfGameCaptured(stats)) => {
+                assert_eq!(stats.match_fingerprint, 424242);
+                assert_eq!(stats.game_duration_secs, 915);
+                let lp = stats.local_player.expect("local_player parsed");
+                assert_eq!(lp.champion_id, 157);
+                assert!(lp.win);
+                assert_eq!((lp.kills, lp.deaths, lp.assists), (11, 4, 14));
+                assert_eq!(lp.damage_dealt, 38200);
+                assert_eq!(lp.items, vec![6672, 3031]);
+                assert_eq!(lp.augments, vec![1003, 1022]);
+            }
+            other => panic!("unexpected eog event: {other:?}"),
+        }
     }
 }

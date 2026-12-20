@@ -12,7 +12,9 @@ use crate::win32::OverlayCorner;
 pub enum TrayAction {
     ToggleOverlay,
     ToggleOverlayCorner,
+    ToggleAutoAccept,
     ToggleItemSetSync,
+    OpenPersonalReview,
     ToggleDiagnostics,
     OpenDiagnostics,
     CheckAppUpdate,
@@ -35,6 +37,7 @@ pub struct TrayController {
     window_mode_status_item: MenuItem,
     toggle_overlay_item: CheckMenuItem,
     toggle_corner_item: MenuItem,
+    toggle_auto_accept_item: CheckMenuItem,
     toggle_item_set_sync_item: CheckMenuItem,
     toggle_diagnostics_item: CheckMenuItem,
     toggle_telemetry_item: CheckMenuItem,
@@ -43,7 +46,9 @@ pub struct TrayController {
     window_mode_status_item_id: MenuId,
     toggle_overlay_id: MenuId,
     toggle_corner_id: MenuId,
+    toggle_auto_accept_id: MenuId,
     toggle_item_set_sync_id: MenuId,
+    open_review_id: MenuId,
     toggle_diagnostics_id: MenuId,
     toggle_telemetry_id: MenuId,
     check_app_update_id: MenuId,
@@ -65,8 +70,10 @@ impl TrayController {
         let window_mode_status_item = MenuItem::new("显示模式: 检测中…", false, None);
         let toggle_overlay_item = CheckMenuItem::new("显示悬浮窗", true, true, None);
         let toggle_corner_item = MenuItem::new("局内位置: 左上角 (点击切右上角)", true, None);
+        let toggle_auto_accept_item = CheckMenuItem::new("自动接受对局", true, true, None);
         let toggle_item_set_sync_item =
             CheckMenuItem::new("自动同步商店出装方案", true, true, None);
+        let open_review_item = MenuItem::new("海克斯复盘与战绩", true, None);
         let toggle_diagnostics_item = CheckMenuItem::new("显示诊断面板", true, false, None);
         let toggle_telemetry_item = CheckMenuItem::new("匿名众包战绩上报", true, true, None);
         let check_app_update_item = MenuItem::new("检查软件版本更新", true, None);
@@ -97,8 +104,12 @@ impl TrayController {
             .context("failed to append overlay toggle item")?;
         menu.append(&toggle_corner_item)
             .context("failed to append corner toggle item")?;
+        menu.append(&toggle_auto_accept_item)
+            .context("failed to append auto-accept toggle item")?;
         menu.append(&toggle_item_set_sync_item)
             .context("failed to append item-set-sync toggle item")?;
+        menu.append(&open_review_item)
+            .context("failed to append personal-review item")?;
         menu.append(&toggle_diagnostics_item)
             .context("failed to append diagnostics toggle item")?;
         menu.append(&toggle_telemetry_item)
@@ -123,7 +134,9 @@ impl TrayController {
         let window_mode_status_item_id = window_mode_status_item.id().clone();
         let toggle_overlay_id = toggle_overlay_item.id().clone();
         let toggle_corner_id = toggle_corner_item.id().clone();
+        let toggle_auto_accept_id = toggle_auto_accept_item.id().clone();
         let toggle_item_set_sync_id = toggle_item_set_sync_item.id().clone();
+        let open_review_id = open_review_item.id().clone();
         let toggle_diagnostics_id = toggle_diagnostics_item.id().clone();
         let toggle_telemetry_id = toggle_telemetry_item.id().clone();
         let check_app_update_id = check_app_update_item.id().clone();
@@ -151,6 +164,7 @@ impl TrayController {
             window_mode_status_item,
             toggle_overlay_item,
             toggle_corner_item,
+            toggle_auto_accept_item,
             toggle_item_set_sync_item,
             toggle_diagnostics_item,
             toggle_telemetry_item,
@@ -159,7 +173,9 @@ impl TrayController {
             window_mode_status_item_id,
             toggle_overlay_id,
             toggle_corner_id,
+            toggle_auto_accept_id,
             toggle_item_set_sync_id,
+            open_review_id,
             toggle_diagnostics_id,
             toggle_telemetry_id,
             check_app_update_id,
@@ -184,8 +200,12 @@ impl TrayController {
                 actions.push(TrayAction::ToggleOverlay);
             } else if id == self.toggle_corner_id {
                 actions.push(TrayAction::ToggleOverlayCorner);
+            } else if id == self.toggle_auto_accept_id {
+                actions.push(TrayAction::ToggleAutoAccept);
             } else if id == self.toggle_item_set_sync_id {
                 actions.push(TrayAction::ToggleItemSetSync);
+            } else if id == self.open_review_id {
+                actions.push(TrayAction::OpenPersonalReview);
             } else if id == self.toggle_diagnostics_id {
                 actions.push(TrayAction::ToggleDiagnostics);
             } else if id == self.toggle_telemetry_id {
@@ -237,9 +257,24 @@ impl TrayController {
         self.window_mode_status_item.set_enabled(clickable);
     }
 
+    /// Returns whether automatic ready-check acceptance is checked.
+    pub fn is_auto_accept_checked(&self) -> bool {
+        self.toggle_auto_accept_item.is_checked()
+    }
+
+    /// Programmatically syncs the automatic ready-check acceptance check item.
+    pub fn set_auto_accept_checked(&self, checked: bool) {
+        self.toggle_auto_accept_item.set_checked(checked);
+    }
+
     /// Returns whether automatic in-game shop item set synchronization is checked.
     pub fn is_item_set_sync_checked(&self) -> bool {
         self.toggle_item_set_sync_item.is_checked()
+    }
+
+    /// Programmatically syncs the automatic shop item set sync check item.
+    pub fn set_item_set_sync_checked(&self, checked: bool) {
+        self.toggle_item_set_sync_item.set_checked(checked);
     }
 
     /// Updates the in-game corner menu label cleanly when flipped between TopLeft and TopRight.

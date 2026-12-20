@@ -143,6 +143,26 @@ pub struct LiveDeathThreat {
     pub assist_count: u32,
 }
 
+/// Owned item summary from Live Client Data API (`allPlayers[me].items`), strictly zero PII.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct LiveOwnedItem {
+    pub item_id: i32,
+    pub price: u32,
+    #[serde(default)]
+    pub consumable: bool,
+}
+
+/// Active downed inhibitor respawn countdown derived from Live API events (`InhibKilled` / `InhibRespawningSoon` / `InhibRespawned`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LiveInhibitorTimer {
+    pub raw_name: String,
+    pub team: LoadingTeamSide,
+    pub is_ally: bool,
+    pub label: String,
+    pub remaining_secs: f64,
+    pub respawning_soon: bool,
+}
+
 /// Snapshot of the local player's in-game state from the Live Client Data API (`127.0.0.1:2999`).
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct LiveGameState {
@@ -156,6 +176,8 @@ pub struct LiveGameState {
     pub current_gold: f64,
     pub owned_item_ids: Vec<i32>,
     #[serde(default)]
+    pub owned_items: Vec<LiveOwnedItem>,
+    #[serde(default)]
     pub is_dead: bool,
     #[serde(default)]
     pub respawn_timer: f64,
@@ -167,6 +189,8 @@ pub struct LiveGameState {
     pub active_team: Option<LoadingTeamSide>,
     #[serde(default)]
     pub death_threats: Vec<LiveDeathThreat>,
+    #[serde(default)]
+    pub downed_inhibitors: Vec<LiveInhibitorTimer>,
 }
 
 /// Strictly anonymized end-of-game participant record (zero PII: no names, PUUIDs, or Riot IDs).
@@ -179,12 +203,33 @@ pub struct EndOfGameParticipant {
     pub augments: Vec<i32>,
 }
 
-/// Strictly anonymized end-of-game match summary ready for crowdsourced telemetry.
+/// Strictly anonymized local-player end-of-game summary for local personal Hextech review (zero PII).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct EndOfGameLocalPlayer {
+    pub champion_id: i32,
+    pub placement: u8,
+    pub win: bool,
+    pub kills: u32,
+    pub deaths: u32,
+    pub assists: u32,
+    pub damage_dealt: u64,
+    pub items: Vec<i32>,
+    pub augments: Vec<i32>,
+}
+
+/// Strictly anonymized end-of-game match summary ready for crowdsourced telemetry and local personal review.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct EndOfGameStats {
     pub game_mode: String,
     pub queue_id: Option<i32>,
+    #[serde(default)]
+    pub game_duration_secs: u64,
     pub participants: Vec<EndOfGameParticipant>,
+    #[serde(default)]
+    pub local_player: Option<EndOfGameLocalPlayer>,
+    /// Transient in-memory match dedupe key (`gameId`); never serialized, persisted, or logged.
+    #[serde(skip)]
+    pub match_fingerprint: u64,
 }
 
 /// Normalized screen-space rectangle (`0.0..=1.0` relative to capture width/height).
@@ -572,4 +617,5 @@ pub enum AppEvent {
     LcuConnectionChanged(bool),
     ItemSetSyncCompleted(ItemSetSyncStatus),
     GameWindowModeUpdated(GameWindowModeInfo),
+    AutoAcceptCountUpdated(u32),
 }

@@ -10,9 +10,10 @@ pub const SIDEBAR_WIDTH_DIP: f32 = 320.0;
 pub const DIAGNOSTICS_WIDTH_DIP: f32 = 440.0;
 pub const DIAGNOSTICS_HEIGHT_DIP: f32 = 560.0;
 
-/// Compact in-game corner HUD dimensions in DIPs (6 core items + 3 situational slots).
+/// Compact in-game corner HUD dimensions in DIPs (header + economy bar + 6 core + 3 situational slots).
 pub const IN_GAME_HUD_WIDTH_DIP: f32 = 324.0;
-pub const IN_GAME_HUD_HEIGHT_DIP: f32 = 304.0;
+pub const IN_GAME_HUD_HEIGHT_DIP: f32 = 334.0;
+pub const IN_GAME_HUD_WITH_INHIB_HEIGHT_DIP: f32 = 362.0;
 pub const IN_GAME_HUD_COLLAPSED_HEIGHT_DIP: f32 = 46.0;
 
 const CARD_WIDTH_RATIO: f32 = 0.78;
@@ -84,6 +85,7 @@ pub enum Win32WindowAction {
         corner: OverlayCorner,
         visible: bool,
         collapsed: bool,
+        has_inhibitor_timers: bool,
     },
     InGameAugmentBar {
         target_rect: Option<WindowRectInfo>,
@@ -431,7 +433,8 @@ mod imp {
         Win32WindowCommand, WindowRectInfo, BENCH_SLOT_HEIGHT_FRAC, BENCH_SLOT_PITCH_FRAC,
         BENCH_SLOT_WIDTH_FRAC, BENCH_STRIP_LEFT_FRAC, BENCH_STRIP_Y_FRAC, DIAGNOSTICS_HEIGHT_DIP,
         DIAGNOSTICS_WIDTH_DIP, IN_GAME_HUD_COLLAPSED_HEIGHT_DIP, IN_GAME_HUD_HEIGHT_DIP,
-        IN_GAME_HUD_WIDTH_DIP, PICK_CARD_BADGE_HEIGHT_FRAC, PICK_CARD_GAP_FRAC,
+        IN_GAME_HUD_WIDTH_DIP, IN_GAME_HUD_WITH_INHIB_HEIGHT_DIP, PICK_CARD_BADGE_HEIGHT_FRAC,
+        PICK_CARD_GAP_FRAC,
         PICK_CARD_STRIP_Y_FRAC, PICK_CARD_WIDTH_FRAC, SIDEBAR_WIDTH_DIP, TEAM_STRIP_RIGHT_FRAC,
     };
 
@@ -1058,7 +1061,15 @@ mod imp {
                 corner,
                 visible,
                 collapsed,
-            } => set_in_game_overlay_mode_hwnd(hwnd, *target_rect, *corner, *visible, *collapsed),
+                has_inhibitor_timers,
+            } => set_in_game_overlay_mode_hwnd(
+                hwnd,
+                *target_rect,
+                *corner,
+                *visible,
+                *collapsed,
+                *has_inhibitor_timers,
+            ),
             Win32WindowAction::InGameAugmentBar {
                 target_rect,
                 visible,
@@ -1231,6 +1242,7 @@ mod imp {
         corner: OverlayCorner,
         visible: bool,
         collapsed: bool,
+        has_inhibitor_timers: bool,
     ) -> Result<()> {
 
         // SAFETY: `hwnd` belongs to the active GPUI window on the UI thread.
@@ -1250,6 +1262,8 @@ mod imp {
             let target_h = target.height().max(80);
             let hud_h_dip = if collapsed {
                 IN_GAME_HUD_COLLAPSED_HEIGHT_DIP
+            } else if has_inhibitor_timers {
+                IN_GAME_HUD_WITH_INHIB_HEIGHT_DIP
             } else {
                 IN_GAME_HUD_HEIGHT_DIP
             };

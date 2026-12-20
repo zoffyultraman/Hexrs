@@ -986,6 +986,38 @@ impl MetaEngine {
         adapt_build_for_situation(base, &own_ctx, owned_item_ids, &profile)
     }
 
+    /// Returns `(name_zh, rarity)` for an `augment_id` from `augment_meta`, if known.
+    pub fn get_augment_display_info(&self, augment_id: i32) -> Option<(String, String)> {
+        if augment_id <= 0 {
+            return None;
+        }
+        let conn = self.conn.lock().ok()?;
+        conn.query_row(
+            "SELECT name_zh, rarity FROM augment_meta WHERE augment_id = ?1",
+            params![augment_id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    /// Returns the Chinese display name for `hero_id` from `champions`, if known.
+    pub fn get_champion_name_zh(&self, hero_id: i32) -> Option<String> {
+        if hero_id <= 0 {
+            return None;
+        }
+        let conn = self.conn.lock().ok()?;
+        conn.query_row(
+            "SELECT name_zh FROM champions WHERE hero_id = ?1",
+            params![hero_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
     /// Builds an LCU native in-game shop item set payload for `hero_id` containing the primary
     /// 6-item build, optional secondary playstyle build, and archetype-matched situational counters.
     pub fn build_shop_item_set_request(

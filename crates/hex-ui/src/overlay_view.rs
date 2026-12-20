@@ -1,10 +1,12 @@
-//! In-game overlay views: compact `324x304` corner HUD (6 core + 3 situational slots) and non-blocking 3/4-column S+~D augment strip.
+//! In-game overlay views: compact `324x334` corner HUD (economy + inhibitor timers + 6 core + 3 situational slots) and non-blocking 3/4-column S+~D augment strip.
 
 use std::path::PathBuf;
 
 use gpui::{div, img, prelude::*, px, Context, Div, FontWeight, ObjectFit};
-use hex_core::HeroTier;
-use hex_data::{AugmentEvaluation, BuildItemInfo, DynamicBuildPlan};
+use hex_core::{HeroTier, LiveInhibitorTimer};
+use hex_data::{
+    AugmentEvaluation, BuildItemInfo, DynamicBuildPlan, EconomyAlertLevel, EconomyReminder,
+};
 
 use crate::app::HexrsApp;
 use crate::components::{self, AccentBar, TierBadgeSize};
@@ -45,9 +47,28 @@ pub fn render_in_game_overlay(app: &HexrsApp, cx: &mut Context<HexrsApp>) -> Div
         .map(|plan| plan.playstyle_tag.clone())
         .filter(|tag| !tag.is_empty());
 
+    let economy = app.current_economy_reminder();
+    let downed_inhibitors = app.current_downed_inhibitors();
+
     if app.in_game_hud_collapsed {
-        let is_situational_badge = situation_summary.is_some();
-        let collapsed_badge = situation_summary.or(playstyle_tag);
+        let urgent_inhib_badge = downed_inhibitors.first().map(|inh| {
+            format!(
+                "{} {}",
+                inh.label,
+                format_countdown_mmss(inh.remaining_secs)
+            )
+        });
+        let economy_badge = economy.as_ref().and_then(|ec| match ec.level {
+            EconomyAlertLevel::FountainNow => Some(format!("可买 {}g", ec.current_gold)),
+            EconomyAlertLevel::CanBuy => Some(format!("{}g 可买", ec.current_gold)),
+            _ => None,
+        });
+        let is_situational_badge =
+            urgent_inhib_badge.is_some() || economy_badge.is_some() || situation_summary.is_some();
+        let collapsed_badge = urgent_inhib_badge
+            .or(economy_badge)
+            .or(situation_summary)
+            .or(playstyle_tag);
         return components::hud_container(
             theme::overlay_card_bg(),
             Some(theme::border_subtle()),
@@ -74,6 +95,17 @@ pub fn render_in_game_overlay(app: &HexrsApp, cx: &mut Context<HexrsApp>) -> Div
         .child(render_hud_collapse_button(true, cx));
     }
 
+    let is_dead = app.live_game.as_ref().is_some_and(|g| g.is_dead);
+    let respawn_secs = app
+        .live_game
+        .as_ref()
+        .map(|g| g.respawn_timer)
+        .unwrap_or(0.0);
+    let affordable_ids: &[i32] = economy
+        .as_ref()
+        .map(|ec| ec.affordable_item_ids.as_slice())
+        .unwrap_or(&[]);
+
     components::hud_container(
         theme::overlay_card_bg(),
         Some(theme::border_subtle()),
@@ -86,7 +118,7 @@ pub fn render_in_game_overlay(app: &HexrsApp, cx: &mut Context<HexrsApp>) -> Div
     .flex()
     .flex_col()
     .justify_between()
-    .gap_1()
+    .gap(px(4.0))
     .text_color(theme::text_primary())
     .child(render_hero_header(
         app.active_hero_icon.clone(),
@@ -95,7 +127,15 @@ pub fn render_in_game_overlay(app: &HexrsApp, cx: &mut Context<HexrsApp>) -> Div
         false,
         cx,
     ))
-    .child(render_item_grid(app, app.dynamic_build.as_ref()))
+    .child(render_economy_bar(economy.as_ref(), is_dead, respawn_secs))
+    .when(!downed_inhibitors.is_empty(), |hud| {
+        hud.child(render_inhibitor_countdown_bar(&downed_inhibitors))
+    })
+    .child(render_item_grid(
+        app,
+        app.dynamic_build.as_ref(),
+        affordable_ids,
+    ))
 }
 
 fn pick_recommended_augment_index(evals: &[AugmentEvaluation]) -> Option<usize> {
@@ -419,7 +459,7 @@ fn render_hero_identity(
             .child("HEX"),
     };
 
-    let max_tag_chars = if collapsed { 5 } else { 8 };
+    let max_tag_chars = if collapsed { 8 } else { 8 };
     let tag_badge = header_badge.map(|tag| truncate_label(&tag, max_tag_chars));
     let (badge_bg, badge_border, badge_text) = if is_situational_badge {
         (theme::gold_dim(), theme::border_gold(), theme::gold())
@@ -471,7 +511,7 @@ fn render_hero_header(
 ) -> Div {
     div()
         .w_full()
-        .h(px(38.0))
+        .h(px(36.0))
         .flex()
         .flex_row()
         .items_center()
@@ -487,7 +527,156 @@ fn render_hero_header(
         .child(render_hud_collapse_button(false, cx))
 }
 
-fn render_item_grid(app: &HexrsApp, build: Option<&DynamicBuildPlan>) -> Div {
+fn render_economy_bar(
+    economy: Option<&EconomyReminder>,
+    is_dead: bool,
+    respawn_secs: f64,
+) -> Div {
+    let Some(ec) = economy else {
+        return div()
+            .w_full()
+            .h(px(24.0))
+            .px(px(6.0))
+            .rounded(px(3.0))
+            .bg(theme::card_bg())
+            .border_1()
+            .border_color(theme::border_cool())
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .font_family(theme::MONO_FONT)
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(theme::gold())
+                    .child("💰 --g"),
+            )
+            .child(
+                div()
+                    .text_size(px(10.0))
+                    .text_color(theme::text_muted())
+                    .child("等待对局实时经济…"),
+            );
+    };
+
+    let (bar_bg, bar_border, text_color) = match ec.level {
+        EconomyAlertLevel::FountainNow => (theme::cyan_dim(), theme::border_cyan(), theme::cyan()),
+        EconomyAlertLevel::CanBuy => (theme::gold_dim(), theme::border_gold(), theme::gold()),
+        EconomyAlertLevel::Approaching => (
+            theme::card_bg(),
+            theme::border_subtle(),
+            theme::text_primary(),
+        ),
+        EconomyAlertLevel::Neutral => (theme::card_bg(), theme::border_cool(), theme::text_muted()),
+    };
+
+    let gold_label = if is_dead && respawn_secs >= 1.0 {
+        format!("复活{}s · {}g", respawn_secs.ceil() as u32, ec.current_gold)
+    } else if is_dead {
+        format!("泉水 · {}g", ec.current_gold)
+    } else {
+        format!("💰 {}g", ec.current_gold)
+    };
+
+    div()
+        .w_full()
+        .h(px(24.0))
+        .px(px(6.0))
+        .rounded(px(3.0))
+        .bg(bar_bg)
+        .border_1()
+        .border_color(bar_border)
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(6.0))
+        .child(
+            div()
+                .text_size(px(10.5))
+                .font_family(theme::MONO_FONT)
+                .font_weight(FontWeight::BOLD)
+                .text_color(if is_dead { theme::cyan() } else { theme::gold() })
+                .child(gold_label),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .flex()
+                .justify_end()
+                .text_size(px(10.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(text_color)
+                .child(truncate_label(&ec.summary_text, 16)),
+        )
+}
+
+fn render_inhibitor_countdown_bar(inhibitors: &[LiveInhibitorTimer]) -> Div {
+    let mut row = div()
+        .w_full()
+        .h(px(22.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(4.0));
+
+    for inh in inhibitors.iter().take(3) {
+        let (bg, border, text) = if inh.respawning_soon {
+            (
+                theme::warning_bg(),
+                theme::warning_border(),
+                theme::warning_text(),
+            )
+        } else if inh.is_ally {
+            (
+                theme::bg_danger_subtle(),
+                theme::danger_border(),
+                theme::warning_text(),
+            )
+        } else {
+            (theme::cyan_dim(), theme::border_cyan(), theme::cyan())
+        };
+        let label = format!("{} {}", inh.label, format_countdown_mmss(inh.remaining_secs));
+        row = row.child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .px(px(5.0))
+                .rounded(px(3.0))
+                .bg(bg)
+                .border_1()
+                .border_color(border)
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(10.0))
+                .font_family(theme::MONO_FONT)
+                .font_weight(FontWeight::BOLD)
+                .text_color(text)
+                .child(label),
+        );
+    }
+
+    row
+}
+
+fn format_countdown_mmss(secs: f64) -> String {
+    let total = secs.max(0.0).ceil() as u32;
+    let mins = total / 60;
+    let rem = total % 60;
+    format!("{mins}:{rem:02}")
+}
+
+fn render_item_grid(
+    app: &HexrsApp,
+    build: Option<&DynamicBuildPlan>,
+    affordable_ids: &[i32],
+) -> Div {
     let Some(plan) = build else {
         return div()
             .w_full()
@@ -532,7 +721,8 @@ fn render_item_grid(app: &HexrsApp, build: Option<&DynamicBuildPlan>) -> Div {
             .gap(px(6.0));
         for item in chunk {
             let icon_path = app.item_icons.get(&item.id).cloned();
-            row = row.child(render_item_slot(item, icon_path));
+            let affordable = !item.already_owned && affordable_ids.contains(&item.id);
+            row = row.child(render_item_slot(item, icon_path, affordable));
         }
         for _ in chunk.len()..3 {
             row = row.child(div().w(px(96.0)).h(px(66.0)));
@@ -586,7 +776,8 @@ fn render_item_grid(app: &HexrsApp, build: Option<&DynamicBuildPlan>) -> Div {
     for idx in 0..3 {
         if let Some(item) = plan.situational_items.get(idx) {
             let icon_path = app.item_icons.get(&item.id).cloned();
-            situational_row = situational_row.child(render_item_slot(item, icon_path));
+            let affordable = !item.already_owned && affordable_ids.contains(&item.id);
+            situational_row = situational_row.child(render_item_slot(item, icon_path, affordable));
         } else {
             situational_row = situational_row.child(render_empty_situational_slot());
         }
@@ -622,13 +813,23 @@ fn render_empty_situational_slot() -> Div {
         .border_color(theme::border_cool())
 }
 
-fn render_item_slot(item: &BuildItemInfo, icon_path: Option<PathBuf>) -> Div {
+fn render_item_slot(
+    item: &BuildItemInfo,
+    icon_path: Option<PathBuf>,
+    affordable: bool,
+) -> Div {
     let situational_tag = item.situational_tag.as_deref().filter(|s| !s.is_empty());
     let (bg, border, name_color) = if item.already_owned {
         (
             theme::owned_item_bg(),
             theme::owned_item_border(),
             theme::cyan(),
+        )
+    } else if affordable {
+        (
+            theme::bg_highlight(),
+            theme::border_gold_strong(),
+            theme::gold(),
         )
     } else if situational_tag.is_some() {
         (
@@ -701,6 +902,24 @@ fn render_item_slot(item: &BuildItemInfo, icon_path: Option<PathBuf>) -> Div {
                 .text_color(name_color)
                 .child(truncate_label(&item.name_zh, 6)),
         )
+        .when(affordable && !item.already_owned, |slot| {
+            slot.child(
+                div()
+                    .absolute()
+                    .top(px(2.0))
+                    .left(px(2.0))
+                    .px(px(3.0))
+                    .py(px(0.5))
+                    .rounded(px(2.0))
+                    .bg(theme::gold_dim())
+                    .border_1()
+                    .border_color(theme::border_gold_strong())
+                    .text_size(px(8.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(theme::gold())
+                    .child("可买"),
+            )
+        })
         .when_some(situational_tag, |slot, tag| {
             let (tag_bg, tag_border, tag_text) = if item.already_owned {
                 (theme::cyan_dim(), theme::border_cyan(), theme::cyan())
