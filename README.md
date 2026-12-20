@@ -76,7 +76,7 @@ Hexrs 围绕 **“不干扰操作、平时零开销、信息一眼即懂”** �
 
 | 悬浮模块 | 位置 | 核心能力 |
 | :--- | :--- | :--- |
-| **左侧吸附侧边栏** | 客户端左侧边缘（`320px`） | 全队英雄与备选池（Top 12）胜率排行、Top 5 搭档推荐与阵容短板诊断（缺法伤/前排/硬控）、自动展开当前英雄核心海克斯 Top 3 与**推荐六神装**、**游戏内商店出装方案自动/一键同步**（无损保留自建装备页）、开黑车队摘要卡片；顶栏内置版本号与新版本跳转标签，并在缺少系统中文 OCR 或检测到独占全屏时展示紧凑告警条 |
+| **左侧吸附侧边栏** | 客户端左侧边缘（`320px`） | 全队英雄与备选池（Top 12）胜率排行（含 `增`/`削`/`调` 平衡微标）、**当前英雄及预览抽屉 ARAM 英雄平衡 Buff 展示**（伤害/承伤/急速/治疗/护盾/韧性等增减益，斗魂竞技场自动隐藏）、Top 5 搭档推荐与阵容短板诊断（缺法伤/前排/硬控）、自动展开当前英雄核心海克斯 Top 3 与**推荐六神装**、**游戏内商店出装方案自动/一键同步**（无损保留自建装备页）、开黑车队摘要卡片；顶栏内置版本号与**应用内一键热更新进度角标**，并在缺少系统中文 OCR 或检测到独占全屏时展示紧凑告警条 |
 | **海克斯渐变队友微 HUD** | 左侧 5 名队友卡右侧（`110~125px`） | GPUI 原生平滑线性渐变暗底 + 最右侧 `3px` 梯队色条；第 1 行去框展示梯度徽章与 `Consolas` 加粗胜率；第 2 行以极简玩家剪影图标区分 V2 战力分与称号；第 3 行以 `16px` 幽灵微胶囊并排显示开黑（`● 黑1`）、上局 **`★ MVP`** 与 `N连胜`/`N连败` |
 | **备选池无缝铭牌底座** | 顶部 10 格备选池头像正下方 | `16~18px` 瘦身铭牌 `0px` 无缝紧贴头像底边、**零像素覆盖头像点击区**；顶部直角 + 底部 `2px` 微圆角 + `2px` 梯队色底线（`S+`/`S` 高光描边），余光一扫即锁定强力英雄 |
 | **中央选卡徽章条** | 2 张 / 3 张选英雄卡正下方 | 通过 LCU `subset-champion-list` 实时读取海克斯大乱斗 2 卡或 3 卡（自动适配第 3 张天选卡居中排列），在卡牌下方空白区渲染评级、英雄名与胜率，**零像素覆盖卡牌**，选定后立即隐藏 |
@@ -100,12 +100,12 @@ Hexrs 围绕 **“不干扰操作、平时零开销、信息一眼即懂”** �
 
 ### 4. 极简便携、客户端效率工具与本地个人海克斯复盘
 
-* **自动接受对局 + 商店出装方案同步**：通过官方 LCU 接口支持匹配弹出自动接受对局（1.5s 防抖 + `ReadyCheck` 兜底）以及选人锁定后自动写入 `[Hexrs]` 商店装备方案（保留用户原有全部自定义装备页），两项开关均可在托盘/面板随时切换并持久化到 `data/settings.json`。
-* **本地个人海克斯复盘与战绩统计**：每局结算自动将本人零 PII 战绩（英雄、胜负、KDA、出装与已选海克斯符文）写入独立的 `data/personal_history.db`（与 `meta.db` 物理隔离，数据热更新不会覆盖）。托盘一键打开**「海克斯复盘与战绩」**面板，支持按模式筛选查看总场次/胜率/KDA/连胜连败、个人海克斯胜率榜、常用英雄战绩与近期对局复盘。
+* **拟人随机自动接受对局 + 商店出装方案同步**：通过官方 LCU 接口支持匹配弹出后**随机延迟 `2~5 秒`（精确到毫秒、基于系统熵源且连续不重复）**自动接受对局，等待后二次校验状态与开关状态（手动接受/拒绝或取消匹配时自动跳过）；选人锁定后自动写入 `[Hexrs]` 商店装备方案（无损保留用户原有全部自定义装备页），两项开关均可在托盘/面板随时切换并持久化到 `data/settings.json`。
+* **本地个人海克斯复盘与战绩统计**：每局结算自动将本人零 PII 战绩（英雄、胜负、KDA、出装与已选海克斯符文）写入独立的 `data/personal_history.db`（与 `meta.db` 物理隔离，数据热更新与主程序热更新均不会覆盖）。托盘一键打开**「海克斯复盘与战绩」**面板，支持按模式筛选查看总场次/胜率/KDA/连胜连败、个人海克斯胜率榜、常用英雄战绩与近期对局复盘。
 * **绿色便携目录**：无需安装运行库，运行时数据（`meta.db`、`personal_history.db`、`settings.json`、图标缓存、`rating_titles.json`、`hexrs.log`）默认保存在 `Hexrs.exe` 同级 `data/` 目录（若目录只读则自动回退至 `%LOCALAPPDATA%\Hexrs`）。
-* **数据热更新 + 客户端版本检测双通道**：
-  * 后台基于 `manifest.json` + SHA-256 校验 + `Zstd` 压缩包原子热更新 `meta.db`；
-  * 客户端内置版本号展示与 **GitHub Releases 自动更新检测**（托盘菜单、选人侧边栏与诊断面板均可手动检查并一键跳转下载；正式版仅追踪正式版通道）。
+* **数据热更新 + 客户端应用内一键热更新双通道**：
+  * **数据热更新**：后台基于 `manifest.json` + SHA-256 校验 + `Zstd` 压缩包原子热更新 `meta.db`（含全英雄 ARAM 平衡修正表）；
+  * **客户端一键热更新**：内置版本号展示与 **GitHub Releases 自动检测**（正式版仅追踪正式版通道），发现新版后可在托盘菜单、选人侧边栏或诊断面板一键下载 ~4.6 MB 的 `Hexrs.exe.zst`，流式展示实时进度条，依次完成**目录写权限预检 → `SHA256SUMS.txt` 双重校验 → Windows PE 文件头校验 → 无脚本 NTFS 原地原子替换 → 无缝重启（沿用管理员权限）并自动清理 `.old` 残留**；完整保留个人战绩与设置，同时保留「网页下载 ↗」兜底入口。
 * **独占全屏预警 + Windows 中文 OCR 自检与诊断面板**：
   * 启动及进选人时只读检测 LCU 游戏设置与 `game.cfg` 的 `WindowMode`，若为独占全屏（`0`）立即在托盘、选人侧边栏和诊断面板告警，并附「打开配置目录」「重新检测显示模式」按钮；
   * 后台独立线程检测系统 `Windows.Media.Ocr` 中文语言包，缺失时提供 **「打开语言设置」「复制安装命令」「重新检测 OCR」** 一键修复按钮；诊断面板同时支持无需对局即可体验的 5 种 UI 快速预览模式。
@@ -151,13 +151,15 @@ Hexrs 围绕 **“不干扰操作、平时零开销、信息一眼即懂”** �
 2. 解压后得到自带完整根目录的便携文件夹 `Hexrs/`：
    ```text
    Hexrs/
-   ├── Hexrs.exe                 # 主程序（Windows x86_64，静态便携）
+   ├── Hexrs.exe                 # 主程序（Windows x86_64，支持应用内一键热更新）
    ├── LICENSE                   # 本项目源代码协议 (GNU GPL-3.0)
    └── data/
        ├── LICENSE               # 第三方数据协议 (CC BY-NC 4.0)
-       ├── meta.db               # 预置海克斯大乱斗英雄/符文/六神装数据库
+       ├── meta.db               # 预置海克斯大乱斗英雄/符文/六神装与 ARAM 平衡数据库
        ├── version.txt           # 本地数据库版本号
-       └── rating_titles.json    # 自定义召唤师称号梯度配置（支持热加载）
+       ├── rating_titles.json    # 自定义召唤师称号梯度配置（支持热加载）
+       ├── personal_history.db   # 首次对局结算后自动创建（本地零 PII 个人复盘库，热更新保留）
+       └── settings.json         # 自动接受对局/商店同步等偏好设置（热更新保留）
    ```
 3. 双击 `Hexrs/Hexrs.exe` 启动，程序常驻系统托盘；打开《英雄联盟》客户端进入选人、加载或对局后将自动切换工作模式，局内长按 `Tab` 键即可查看双方 10 人实时战绩评分。
 
@@ -196,11 +198,13 @@ Hexrs 围绕 **“不干扰操作、平时零开销、信息一眼即懂”** �
 * **局内悬浮窗被游戏遮挡**：请将游戏内视频显示模式设为**无边框窗口化**（独占全屏会阻止系统级置顶悬浮窗绘制）。
 * **局内 `Tab` 战绩面板轻微偏移**：请确认游戏内设置的 **界面缩放（HUD Scale）** 保持默认 `100%`（所有定位均按游戏窗口宽高比例自适应 1080p / 2K / 4K）。
 * **国服 / WeGame 下无法识别选人界面**：若客户端以管理员权限启动，请右键托盘选择**“以管理员身份重启 (UAC)”**（或打开诊断面板点击提权按钮）。
-* **Windows Defender / 安全软件误报**：开源便携 `.exe` 暂未配置商业代码签名证书；所有发布产物均由本仓库 GitHub Actions 公开源码自动编译，核对发布记录后可手动加入信任白名单。
+* **应用内一键热更新提示无写入权限或下载超时**：若将程序解压在 `Program Files` 等系统受保护目录，请先右键托盘选择**“以管理员身份重启 (UAC)”**后再更新；若直连 GitHub 较慢，可配置 `HEXRS_UPDATE_MIRROR_PREFIX` 环境变量使用 `https://` 加速代理，或直接点击诊断面板底部 **「网页下载 ↗」** 手动覆盖 `Hexrs.exe`。
+* **Windows Defender / 安全软件误报**：开源便携 `.exe` 暂未配置商业代码签名证书；所有发布产物均由本仓库 GitHub Actions 公开源码自动编译，核对发布记录与 `SHA256SUMS.txt` 后可手动加入信任白名单。
 
 #### 2. 可选环境变量
 * `HEXRS_MANIFEST_URL`：自定义数据热更新 `manifest.json` 地址（默认指向本仓库 `data` 分支）。
 * `HEXRS_RELEASES_API_URL`：自定义客户端版本更新检查的 GitHub Releases API 地址。
+* `HEXRS_UPDATE_MIRROR_PREFIX`：可选配置 `https://` 加速前缀（例如 `https://gh-proxy.com/`），用于加速应用内一键热更新拉取 `Hexrs.exe.zst` 与 `SHA256SUMS.txt`。
 * `HEXRS_TELEMETRY_URL`：配置匿名战绩众包上报接收端 URL（默认未配置，自动跳过网络上报）。
 
 #### 3. 从源码构建（Windows x86_64）
@@ -222,16 +226,16 @@ cargo build --release --target x86_64-pc-windows-msvc --bin Hexrs
 flowchart LR
     Core["hex-core
 LCU WS/REST · SGP q_2400 · Live API 2999
-10人加载/局内名单 · V2 评分与开黑 · 状态机"]
+V2 评分与开黑 · 2~5s随机自动接受 · 商店同步 · 全屏检测"]
     Vision["hex-vision
 按需 WGC 抓屏 · ARAM 门控 · OCR 环境自检
 3/4卡海克斯 · 加载排卡 · Tab 2x放大对齐"]
     Data["hex-data
-内存 SQLite · 英雄/符文/六神装
-Zstd 热更新 · Releases 更新检测 · 脱敏 EOG"]
+内存 SQLite · ARAM 平衡表 · 个人复盘库
+局势出装/经济 · Zstd 热更新 · 应用内一键自更新"]
     UI["hex-ui (GPUI 0.2.2)
-选人侧边栏与3条窄条 · 加载10人条
-可折叠出装 HUD · 长按Tab双侧面板 · 诊断与托盘"]
+选人侧边栏与窄条 · 加载10人条 · Tab双侧面板
+可折叠出装 HUD · 个人复盘 · 诊断与热更新进度"]
 
     Core --> UI
     Vision --> UI
@@ -242,17 +246,17 @@ Zstd 热更新 · Releases 更新检测 · 脱敏 EOG"]
 ```text
 Hexrs/
 ├── crates/
-│   ├── hex-core/        # 进程监控、LCU/SGP 双通道、Live API (2999)、10 人加载与局内名单、V2 评分与开黑、状态机
+│   ├── hex-core/        # 进程监控、LCU/SGP 双通道、Live API (2999)、10 人加载与局内名单、V2 评分与开黑、随机自动接受与商店出装同步
 │   ├── hex-vision/      # WGC 按需抓屏、WinRT OCR（海克斯/加载排卡/Tab 2x 放大对齐与环境自检）、DCT-II pHash
-│   ├── hex-data/        # 内存只读 SQLite 引擎、六神装与协同推荐、Zstd 热更新、GitHub Releases 更新检测、脱敏 EOG
-│   └── hex-ui/          # GPUI 选人侧边栏与窄条、加载 10 人总览、长按 Tab 双侧面板、可折叠出装 HUD、海克斯评分条、托盘与诊断
+│   ├── hex-data/        # 内存只读 SQLite 引擎、ARAM 平衡表、局势动态出装与经济提醒、个人复盘库、Zstd 热更新与应用内原子自更新
+│   └── hex-ui/          # GPUI 选人侧边栏与窄条、加载 10 人总览、长按 Tab 双侧面板、可折叠出装 HUD、海克斯评分条、个人复盘与托盘诊断
 ├── scripts/
-│   ├── fetch_cdragon.py # 拉取 CommunityDragon 英雄/装备/海克斯静态元数据与一致 pHash
-│   └── calc_meta.py     # 融合 czgreat/aramhex-data 生成平滑胜率、六神装、meta.db.zst 与 manifest.json
+│   ├── fetch_cdragon.py # 拉取 CommunityDragon 英雄/装备/海克斯元数据、pHash 与全英雄 ARAM 平衡修正
+│   └── calc_meta.py     # 融合 czgreat/aramhex-data 与 ARAM 平衡表生成平滑胜率、六神装、meta.db.zst 与 manifest.json
 ├── docs/images/         # README 选人与局内实机展示截图
 ├── licenses/
 │   └── CC-BY-NC-4.0-LICENSE
-└── .github/workflows/   # Windows 自动构建、便携双协议 Release 打包与数据定时更新
+└── .github/workflows/   # Windows 自动构建、便携双协议 Release 打包（含 Hexrs.exe.zst + SHA256SUMS.txt）与数据定时更新
 ```
 
 ---
@@ -270,6 +274,7 @@ Hexrs/
 * [czgreat/aramhex-data](https://github.com/czgreat/aramhex-data)：提供高质量的海克斯大乱斗英雄、海克斯符文与出装统计数据。
 * [LeagueAkari](https://github.com/LeagueAkari/LeagueAkari)（MIT License）：本项目的 SGP `tag=q_2400` 队列查询策略、团队贡献比评分思想及图/并查集开黑推理方案均参考自其优秀的开源设计。
 * [CommunityDragon](https://communitydragon.org/)：提供基础英雄、装备与海克斯图标及静态元数据。
+* [nomi-san/balance-buff-viewer](https://github.com/nomi-san/balance-buff-viewer)（MIT License）：提供持续随游戏版本同步的 ARAM 英雄平衡 Buff 修正数据。
 
 ---
 
