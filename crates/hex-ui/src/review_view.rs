@@ -274,6 +274,7 @@ fn render_augment_stats_section(app: &HexrsApp, stats: &[PersonalAugmentStat]) -
                 .and_then(|m| m.get_augment_display_info(stat.augment_id))
                 .unwrap_or_else(|| (format!("海克斯 #{}", stat.augment_id), String::new()));
             let (rarity_bg, rarity_border, rarity_text) = rarity_colors(&rarity);
+            let has_rarity = !rarity.is_empty();
 
             rows = rows.child(
                 div()
@@ -295,7 +296,7 @@ fn render_augment_stats_section(app: &HexrsApp, stats: &[PersonalAugmentStat]) -
                             .flex()
                             .items_center()
                             .gap_1()
-                            .when(!rarity.is_empty(), |r| {
+                            .when(has_rarity, |r| {
                                 r.child(
                                     div()
                                         .px(px(4.0))
@@ -524,6 +525,7 @@ fn render_recent_matches_section(app: &HexrsApp, matches: &[PersonalMatchRecord]
             .map(lookup_item_name_zh)
             .collect::<Vec<_>>()
             .join(" · ");
+        let has_item_summary = !item_summary.is_empty();
 
         list = list.child(
             div()
@@ -601,7 +603,7 @@ fn render_recent_matches_section(app: &HexrsApp, matches: &[PersonalMatchRecord]
                         ),
                 )
                 .when(!m.augments.is_empty(), |card| card.child(aug_chips))
-                .when(!item_summary.is_empty(), |card| {
+                .when(has_item_summary, |card| {
                     card.child(
                         div()
                             .text_size(px(10.0))

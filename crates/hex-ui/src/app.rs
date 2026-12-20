@@ -142,7 +142,7 @@ pub struct HexrsApp {
     loading_card_order: Option<(u64, Vec<usize>, Vec<usize>)>,
     tab_visual_keys: Option<(u64, Vec<TabRosterKey>, Vec<TabRosterKey>)>,
     last_tab_target_keys: Option<(u64, Vec<TabRosterKey>, Vec<TabRosterKey>)>,
-    meta: Option<MetaEngine>,
+    pub(crate) meta: Option<MetaEngine>,
     icon_cache: IconCache,
     icon_ready_rx: Receiver<()>,
     event_rx: Receiver<AppEvent>,
